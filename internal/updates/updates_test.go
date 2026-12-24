@@ -1,6 +1,12 @@
 package updates
 
-import "testing"
+import (
+	"errors"
+	"testing"
+
+	"github.com/abhigyan-chatterjee/aurora/internal/devel"
+	"github.com/abhigyan-chatterjee/aurora/internal/resolve"
+)
 
 func TestKindLabel(t *testing.T) {
 	cases := map[Kind]string{
@@ -70,6 +76,134 @@ func TestResolveAURNames(t *testing.T) {
 	}
 	if empty := ResolveAURNames(nil); len(empty) != 0 {
 		t.Errorf("expected no names for nil input, got %v", empty)
+	}
+}
+
+func installTestHooks(t *testing.T) {
+	t.Helper()
+	origForeign := getForeignPackages
+	origBatch := getAURInfoBatch
+	origNewer := isNewerVersion
+	origDevel := checkDevel
+	origCheck := checkUpdates
+	origRepoMap := repoMap
+	t.Cleanup(func() {
+		getForeignPackages = origForeign
+		getAURInfoBatch = origBatch
+		isNewerVersion = origNewer
+		checkDevel = origDevel
+		checkUpdates = origCheck
+		repoMap = origRepoMap
+	})
+	checkUpdates = func() (map[string][2]string, bool, error) { return nil, true, nil }
+	repoMap = func() (map[string]string, error) { return map[string]string{}, nil }
+}
+
+func TestCollectWithOptions_NoDevelDoesNotCallCheck(t *testing.T) {
+	installTestHooks(t)
+	called := false
+	getForeignPackages = func() (map[string]string, error) {
+		return map[string]string{"foo-git": "1.0"}, nil
+	}
+	getAURInfoBatch = func(names []string) ([]resolve.AURResult, error) {
+		return []resolve.AURResult{{Name: "foo-git", Version: "1.0", Maintainer: "alice"}}, nil
+	}
+	isNewerVersion = func(current, candidate string) bool { return false }
+	checkDevel = func(foreign map[string]string, parallelism int) devel.CheckResult {
+		called = true
+		return devel.CheckResult{}
+	}
+
+	report := CollectWithOptions(Options{Parallelism: 2, Devel: false})
+	if called {
+		t.Errorf("checkDevel called with Devel=false")
+	}
+	if len(report.Entries) != 0 {
+		t.Errorf("expected no entries, got %v", report.Entries)
+	}
+}
+
+func TestCollectWithOptions_DevelMergesGitUpgrades(t *testing.T) {
+	installTestHooks(t)
+	getForeignPackages = func() (map[string]string, error) {
+		return map[string]string{"foo-git": "1.0"}, nil
+	}
+	getAURInfoBatch = func(names []string) ([]resolve.AURResult, error) {
+		return []resolve.AURResult{{
+			Name: "foo-git", Version: "1.0", Maintainer: "alice", OutOfDate: 1700000000,
+		}}, nil
+	}
+	isNewerVersion = func(current, candidate string) bool { return false }
+	checkDevel = func(foreign map[string]string, parallelism int) devel.CheckResult {
+		return devel.CheckResult{
+			Upgrades: []devel.Upgrade{{
+				Name:         "foo-git",
+				CurrentSHA:   "aaaaaaa1111111111111111111111111111111",
+				CandidateSHA: "bbbbbbb2222222222222222222222222222222",
+			}},
+			Baselines: []string{"bar-git"},
+			Warnings:  []error{errors.New("boom")},
+		}
+	}
+
+	report := CollectWithOptions(Options{Parallelism: 2, Devel: true})
+	if len(report.Entries) != 1 {
+		t.Fatalf("expected 1 entry, got %+v", report.Entries)
+	}
+	e := report.Entries[0]
+	if e.Name != "foo-git" || e.Kind != KindAUR {
+		t.Errorf("entry = %+v, want foo-git AUR", e)
+	}
+	if e.Current != "git:aaaaaaa" || e.Candidate != "git:bbbbbbb" {
+		t.Errorf("entry versions = %q -> %q, want git:aaaaaaa -> git:bbbbbbb", e.Current, e.Candidate)
+	}
+	if e.Maintainer != "alice" {
+		t.Errorf("Maintainer = %q, want alice", e.Maintainer)
+	}
+	if e.OutOfDateSince != 1700000000 || !e.OutOfDate {
+		t.Errorf("OutOfDateSince=%d OutOfDate=%v, want 1700000000 true", e.OutOfDateSince, e.OutOfDate)
+	}
+	if len(report.DevelBaselines) != 1 || report.DevelBaselines[0] != "bar-git" {
+		t.Errorf("DevelBaselines = %v, want [bar-git]", report.DevelBaselines)
+	}
+	if len(report.Warnings) != 1 || report.Warnings[0].Error() != "boom" {
+		t.Errorf("Warnings = %v, want [boom]", report.Warnings)
+	}
+}
+
+func TestCollectWithOptions_DevelDeduplicatesVercmp(t *testing.T) {
+	installTestHooks(t)
+	getForeignPackages = func() (map[string]string, error) {
+		return map[string]string{"foo-git": "1.0"}, nil
+	}
+	getAURInfoBatch = func(names []string) ([]resolve.AURResult, error) {
+		return []resolve.AURResult{{
+			Name: "foo-git", Version: "2.0", Maintainer: "alice",
+		}}, nil
+	}
+	isNewerVersion = func(current, candidate string) bool { return true }
+	checkDevel = func(foreign map[string]string, parallelism int) devel.CheckResult {
+		return devel.CheckResult{
+			Upgrades: []devel.Upgrade{{
+				Name:         "foo-git",
+				CurrentSHA:   "aaaaaaa1111111111111111111111111111111",
+				CandidateSHA: "bbbbbbb2222222222222222222222222222222",
+			}},
+		}
+	}
+
+	report := CollectWithOptions(Options{Parallelism: 2, Devel: true})
+	count := 0
+	for _, e := range report.Entries {
+		if e.Name == "foo-git" {
+			count++
+			if e.Candidate != "2.0" {
+				t.Errorf("expected vercmp entry kept (Candidate 2.0), got %q", e.Candidate)
+			}
+		}
+	}
+	if count != 1 {
+		t.Errorf("foo-git appears %d times, want 1; entries=%+v", count, report.Entries)
 	}
 }
 

@@ -6,14 +6,21 @@ import (
 	"fmt"
 	"os"
 	"strings"
+	"time"
 
 	"github.com/abhigyan-chatterjee/aurora/internal/aur"
+	"github.com/abhigyan-chatterjee/aurora/internal/devel"
 	"github.com/abhigyan-chatterjee/aurora/internal/lookup"
 	"github.com/abhigyan-chatterjee/aurora/internal/pacman"
 	"github.com/abhigyan-chatterjee/aurora/internal/resolve"
 	"github.com/abhigyan-chatterjee/aurora/internal/ui"
 
 	"github.com/spf13/cobra"
+)
+
+var (
+	installNowFunc     = time.Now
+	installRecordDevel = devel.RecordInstalled
 )
 
 var (
@@ -32,6 +39,10 @@ type installPlanItem struct {
 	Repo    string
 	IsDep   bool
 	Version string
+	// AURMeta is the resolved AUR metadata for this item, or nil when the
+	// item was pulled in as a dependency without RPC metadata. Nil avoids
+	// false-positive orphan/0-vote warnings on dependencies.
+	AURMeta *resolve.AURResult
 }
 
 func install(cmd *cobra.Command, args []string) error {
@@ -101,6 +112,11 @@ func install(cmd *cobra.Command, args []string) error {
 		})
 		switch {
 		case err == nil:
+			if devel.IsDevelPackage(item.Name) {
+				if derr := installRecordDevel(item.Name); derr != nil {
+					ui.Warn("could not record -git revision for %s: %v", item.Name, derr)
+				}
+			}
 		case errors.Is(err, aur.ErrReviewDeclined):
 			ui.Out("Skipped building %s.\n", item.Name)
 		default:
@@ -271,6 +287,7 @@ func buildInstallPlan(resolvedList []*resolve.ResolvedPackage, reader *bufio.Rea
 			name := res.AURResult.Name
 			finalName := name
 			finalVersion := res.AURResult.Version
+			finalMeta := res.AURResult
 
 			if binRes, ok := binCache[name]; ok {
 				if qualifyingCount > 1 {
@@ -292,6 +309,7 @@ func buildInstallPlan(resolvedList []*resolve.ResolvedPackage, reader *bufio.Rea
 				case ui.BinChoiceBinary:
 					finalName = binRes.Name
 					finalVersion = binRes.Version
+					finalMeta = binRes
 				case ui.BinChoiceSkip:
 					continue
 				}
@@ -304,6 +322,7 @@ func buildInstallPlan(resolvedList []*resolve.ResolvedPackage, reader *bufio.Rea
 				Name:    finalName,
 				Source:  resolve.SourceAUR,
 				Version: finalVersion,
+				AURMeta: finalMeta,
 			})
 		default:
 			// Not found by exact name. Offer suggestions only for a single
@@ -358,6 +377,7 @@ func applyAURBinChoice(item installPlanItem, reader *bufio.Reader, resolvedList 
 	case ui.BinChoiceBinary:
 		item.Name = binRes.Name
 		item.Version = binRes.Version
+		item.AURMeta = binRes
 	case ui.BinChoiceSkip:
 		return item, true
 	}
@@ -420,7 +440,8 @@ func promptSuggestion(res *resolve.ResolvedPackage, reader *bufio.Reader, filter
 			Version:     r.Version,
 			Description: r.Description,
 		})
-		items[index] = installPlanItem{Name: r.Name, Source: resolve.SourceAUR, Version: r.Version}
+		pkgCopy := r
+		items[index] = installPlanItem{Name: r.Name, Source: resolve.SourceAUR, Version: r.Version, AURMeta: &pkgCopy}
 		index++
 	}
 
@@ -485,6 +506,11 @@ func printInstallPlan(official, aurPlan []installPlanItem) {
 			note = "AUR dependency"
 		}
 		ui.Preview("  - %s (%s)\n", item.Name, note)
+		if item.AURMeta != nil {
+			for _, w := range aur.CheckHealth(*item.AURMeta, installNowFunc(), true) {
+				ui.Preview("    ! %s\n", w.Message)
+			}
+		}
 	}
 }
 

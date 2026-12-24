@@ -2,6 +2,7 @@ package cmd
 
 import (
 	"fmt"
+	"strings"
 
 	"github.com/abhigyan-chatterjee/aurora/internal/ui"
 	"github.com/abhigyan-chatterjee/aurora/internal/updates"
@@ -22,12 +23,20 @@ func (e *silentExitError) ExitCode() int { return e.code }
 var (
 	outdatedAUROnlyFlag bool
 	outdatedReposFlag   bool
+	outdatedDevelFlag   bool
+	outdatedCollectFunc = updates.CollectWithOptions
 )
 
 func outdated(cmd *cobra.Command, args []string) error {
-	report := updates.Collect(appConfig.Parallelism)
+	report := outdatedCollectFunc(updates.Options{
+		Parallelism: appConfig.Parallelism,
+		Devel:       outdatedDevelFlag || appConfig.Devel,
+	})
 	for _, w := range report.Warnings {
 		ui.Warn("%v", w)
+	}
+	if len(report.DevelBaselines) > 0 && !jsonFlag {
+		ui.Out("Note: recorded initial git baseline for %s (future --devel runs will check for new commits).\n", strings.Join(report.DevelBaselines, ", "))
 	}
 
 	entries := report.Entries
@@ -100,6 +109,7 @@ it can be used from scripts and cron.
 Examples:
   aurora outdated
   aurora outdated --aur
+  aurora outdated --devel
   aurora outdated --json`,
 	RunE: outdated,
 }
@@ -107,5 +117,6 @@ Examples:
 func init() {
 	outdatedCmd.Flags().BoolVar(&outdatedAUROnlyFlag, "aur", false, "only report AUR packages")
 	outdatedCmd.Flags().BoolVar(&outdatedReposFlag, "repos", false, "only report repository packages")
+	outdatedCmd.Flags().BoolVar(&outdatedDevelFlag, "devel", false, "also check upstream git commits for installed -git AUR packages")
 	rootCmd.AddCommand(outdatedCmd)
 }
