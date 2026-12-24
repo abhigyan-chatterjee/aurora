@@ -4,6 +4,18 @@
 
 ---
 
+## What's New in v0.7
+
+v0.7 adds proactive Arch maintenance checks, richer package health context, and everyday diagnostic commands:
+
+- **Arch Linux News check** — checks the Arch Linux RSS feed for unread announcements before `aurora update` (fail-open so a network outage never blocks an upgrade). Disable per run with `--no-news` or globally with `check_news = false`.
+- **AUR health warnings** — surfaces orphaned (no maintainer) packages, out-of-date timestamps with relative age, and zero-vote cautions during installs, and exposes maintainer, orphan status, and out-of-date dates in `aurora info` (text and `--json`).
+- **`.pacnew` / `.pacsave` detection** — `aurora doctor` checks for leftover `.pacnew` and `.pacsave` config files (via `pacdiff -o` when available, otherwise scanning `/etc`) and reports `ok` or `warn` with a `pacdiff` hint.
+- **`aurora why` and `aurora owns`** — explains why a package is installed (`pacman -Qi`, plus reverse dependency chains via `pactree -r`) and reports which package owns one or more files or commands (`pacman -Qo`). Both support `--json`.
+- **Opt-in `-git` (`--devel`) tracking** — `aurora outdated --devel` and `aurora update --devel` (or `devel = true` in config) check upstream commits for `-git` AUR packages.
+
+---
+
 ## What's New in v0.6
 
 v0.6 asks one question the AUR never does: someone already built this for you, do you want the compiled copy or the recipe?
@@ -63,14 +75,16 @@ v0.5 fixes a PKGBUILD parser that reported the wrong dependencies, makes the CLI
 | Command | What it does |
 |---|---|
 | `aurora doctor [--json]` | Check that this machine can use every feature |
-| `aurora outdated [--aur\|--repos] [--json]` | List available updates without changing anything |
+| `aurora outdated [--aur\|--repos] [--devel] [--json]` | List available updates without changing anything |
 | `aurora explain [topic]` | Learn Arch Linux concepts, pacman flags, and AUR workflows |
+| `aurora why <package> [--json]` | Explain why a package is installed and what requires it |
+| `aurora owns <path...> [--json]` | Show which package owns one or more files or commands |
 | `aurora inspect <package> [--from\|-O\|-A] [--raw] [--json]` | Inspect a PKGBUILD or official package metadata (alias: `pkgbuild`) |
 | `aurora search <query...> [--from\|-O\|-A] [--json]` | Search official repos and the AUR concurrently |
 | `aurora info <package...> [--from\|-O\|-A] [--json]` | Show detailed package information |
 | `aurora install <package...> [--from\|-O\|-A] [--dry-run] [-i] [--diff] [--no-deps]` | Install in batch with preview, PKGBUILD review, dependency ordering and a `-bin` vs source choice |
 | `aurora remove <package...>` | Remove packages with orphan cleanup (`-Rns`) |
-| `aurora update [--dry-run] [--diff] [--no-deps]` | Full system upgrade, then rebuild outdated AUR packages |
+| `aurora update [--dry-run] [--diff] [--no-deps] [--no-news] [--devel]` | Full system upgrade, then rebuild outdated AUR packages |
 | `aurora autoremove` | Remove unneeded orphan dependencies (apt-style) |
 | `aurora list [query] [--official\|--foreign\|--orphans\|--upgradable] [--all] [--json]` | List packages by category |
 | `aurora clean [--cache\|--pacman\|--all] [--dry-run]` | Reclaim disk space from build artifacts and package caches |
@@ -82,7 +96,7 @@ v0.5 fixes a PKGBUILD parser that reported the wrong dependencies, makes the CLI
 - **`-y, --yes`**: Skip Aurora's own confirmation prompts. pacman itself runs with `--noconfirm`.
 - **`-c, --concise`**: Suppress teaching explanations and notes.
 - **`-q, --quiet`**: Suppress informational output. Warnings, errors and the package list shown before a confirmation are always printed.
-- **`--json`**: Emit machine-readable JSON instead of prose. Supported by `search`, `info`, `list`, `inspect`, `outdated` and `doctor`; other commands reject it rather than silently printing nothing.
+- **`--json`**: Emit machine-readable JSON instead of prose. Supported by `search`, `info`, `list`, `inspect`, `outdated`, `doctor`, `why` and `owns`; other commands reject it rather than silently printing nothing.
 - **`-v, --version`**: Show the Aurora version.
 
 `--yes`, `--concise`, `--quiet`, `--from` and the other settings can also be set in the config file; an explicit flag always wins.
@@ -124,6 +138,12 @@ aur_deps = true
 # Strategy for AUR packages when a matching -bin package exists:
 # "prompt" (default), "always", or "never"
 prefer_bin = "prompt"
+
+# Check the Arch Linux RSS feed for unread news before running `aurora update`
+check_news = true
+
+# Track upstream commits for -git AUR packages during `outdated` / `update`
+devel = false
 ```
 
 Run `aurora doctor` to confirm the file was picked up.

@@ -3,7 +3,10 @@ package cmd
 import (
 	"errors"
 	"fmt"
+	"strings"
+	"time"
 
+	"github.com/abhigyan-chatterjee/aurora/internal/aur"
 	"github.com/abhigyan-chatterjee/aurora/internal/resolve"
 	"github.com/abhigyan-chatterjee/aurora/internal/ui"
 
@@ -14,21 +17,28 @@ var (
 	infoFromFlag     string
 	infoOfficialFlag bool
 	infoAURFlag      bool
+
+	// Injectable hooks so unit tests run completely offline and deterministically.
+	infoResolveFunc = resolveForInstall
+	infoNowFunc     = time.Now
 )
 
 // packageInfoJSON is the --json shape for `aurora info`.
 type packageInfoJSON struct {
-	Query       string   `json:"query"`
-	Found       bool     `json:"found"`
-	Name        string   `json:"name,omitempty"`
-	Version     string   `json:"version,omitempty"`
-	Description string   `json:"description,omitempty"`
-	Source      string   `json:"source,omitempty"`
-	Repo        string   `json:"repo,omitempty"`
-	URL         string   `json:"url,omitempty"`
-	Votes       int      `json:"votes,omitempty"`
-	OutOfDate   bool     `json:"out_of_date,omitempty"`
-	Warnings    []string `json:"warnings,omitempty"`
+	Query         string   `json:"query"`
+	Found         bool     `json:"found"`
+	Name          string   `json:"name,omitempty"`
+	Version       string   `json:"version,omitempty"`
+	Description   string   `json:"description,omitempty"`
+	Source        string   `json:"source,omitempty"`
+	Repo          string   `json:"repo,omitempty"`
+	URL           string   `json:"url,omitempty"`
+	Votes         int      `json:"votes,omitempty"`
+	Maintainer    string   `json:"maintainer,omitempty"`
+	Orphaned      bool     `json:"orphaned,omitempty"`
+	OutOfDate     bool     `json:"out_of_date,omitempty"`
+	OutOfDateDate string   `json:"out_of_date_date,omitempty"`
+	Warnings      []string `json:"warnings,omitempty"`
 }
 
 func info(cmd *cobra.Command, args []string) error {
@@ -46,7 +56,7 @@ func info(cmd *cobra.Command, args []string) error {
 		return errors.Join(nameErrs...)
 	}
 
-	resolvedList := resolveForInstall(validArgs, filter)
+	resolvedList := infoResolveFunc(validArgs, filter)
 
 	var (
 		errs    []error
@@ -88,6 +98,14 @@ func info(cmd *cobra.Command, args []string) error {
 
 		case resolved.ChosenSource == resolve.SourceAUR && resolved.AURResult != nil:
 			pkg := resolved.AURResult
+			maintainer := strings.TrimSpace(pkg.Maintainer)
+			orphaned := maintainer == ""
+			outOfDate := pkg.IsOutOfDate()
+			var outOfDateDate string
+			if outOfDate {
+				outOfDateDate = aur.FormatOutOfDateDate(pkg.OutOfDate)
+			}
+
 			entry.Found = true
 			entry.Name = pkg.Name
 			entry.Version = pkg.Version
@@ -95,7 +113,10 @@ func info(cmd *cobra.Command, args []string) error {
 			entry.Source = "AUR"
 			entry.URL = pkg.URL
 			entry.Votes = pkg.NumVotes
-			entry.OutOfDate = pkg.IsOutOfDate()
+			entry.Maintainer = maintainer
+			entry.Orphaned = orphaned
+			entry.OutOfDate = outOfDate
+			entry.OutOfDateDate = outOfDateDate
 
 			if !jsonFlag {
 				ui.Out("\n--- Package Details: %s ---\n", pkg.Name)
@@ -104,8 +125,13 @@ func info(cmd *cobra.Command, args []string) error {
 				ui.Out("Description : %s\n", pkg.Description)
 				ui.Out("URL         : %s\n", pkg.URL)
 				ui.Out("Votes       : %d\n", pkg.NumVotes)
-				if pkg.IsOutOfDate() {
-					ui.Outln("Status      : flagged out of date by the AUR maintainer")
+				if orphaned {
+					ui.Outln("Maintainer  : None (orphaned)")
+				} else {
+					ui.Out("Maintainer  : %s\n", maintainer)
+				}
+				if outOfDate {
+					ui.Out("Status      : %s\n", aur.FormatOutOfDateWarning(pkg.OutOfDate, infoNowFunc()))
 				}
 				ui.Outln("Source      : AUR")
 				if !conciseFlag {

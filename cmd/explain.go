@@ -125,6 +125,41 @@ Orphans:
   Remove them with: 'aurora autoremove'`,
 		Aliases: []string{"foreign", "foreign-packages", "orphans"},
 	},
+	{
+		Title:   ".pacnew & .pacsave Files",
+		Summary: "Config files saved by pacman during upgrades or removals for manual review.",
+		Description: `When pacman upgrades or removes a package whose configuration file you edited,
+it avoids silently overwriting or discarding your changes:
+
+  .pacnew  : Created during an upgrade when a package ships a newer default
+             config file. Your active config stays intact, and the new default
+             is saved beside it as '<file>.pacnew'.
+  .pacsave : Created when removing a package that has modified config files,
+             preserving your edits in case you reinstall it later.
+
+How to handle them:
+  - Run 'aurora doctor' to detect leftover .pacnew and .pacsave files.
+  - Run 'pacdiff' (from pacman-contrib) to review, diff, and merge changes into
+    your active configuration, or remove the file once you have merged it.`,
+		Aliases: []string{"pacnew", "pacsave", "pacdiff", "config-files"},
+	},
+	{
+		Title:   "Package Ownership & Dependency Reasons (-Qi / -Qo)",
+		Summary: "Find out why a package is installed or which package owns a file.",
+		Description: `Pacman tracks both why every package was installed and which package owns each
+file on your system. Aurora wraps these two queries in plain English:
+
+  aurora why <pkg>    (pacman -Qi / pactree -r)
+    Reports whether a package was installed explicitly or as a dependency,
+    what currently requires it, and — for dependencies — the reverse
+    dependency chain when 'pactree' (pacman-contrib) is installed.
+
+  aurora owns <path>  (pacman -Qo)
+    Shows which installed package owns a file path or bare command name
+    resolved from $PATH (for example, 'aurora owns git' or
+    'aurora owns /etc/pacman.conf').`,
+		Aliases: []string{"why", "owns", "-Qi", "-Qo", "qi", "qo", "ownership"},
+	},
 }
 
 func explain(cmd *cobra.Command, args []string) error {
@@ -223,7 +258,9 @@ Available topics:
   - official / official-repos
   - pkgbuild / makepkg
   - partial-upgrades
-  - foreign / orphans`,
+  - foreign / orphans
+  - pacnew / pacsave / pacdiff
+  - why / owns / -Qi / -Qo`,
 	RunE:              explain,
 	ValidArgsFunction: completeExplainTopics,
 }

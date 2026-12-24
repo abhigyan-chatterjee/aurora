@@ -7,6 +7,7 @@ import (
 
 	"github.com/abhigyan-chatterjee/aurora/internal/aur"
 	"github.com/abhigyan-chatterjee/aurora/internal/config"
+	"github.com/abhigyan-chatterjee/aurora/internal/news"
 	"github.com/abhigyan-chatterjee/aurora/internal/run"
 	"github.com/abhigyan-chatterjee/aurora/internal/ui"
 	"github.com/spf13/cobra"
@@ -58,7 +59,7 @@ Run 'aurora doctor' to check that this machine can use every feature.`,
 		// it. Accepting it elsewhere silenced the transaction plan and left the
 		// user staring at a bare confirmation prompt.
 		if jsonFlag && !jsonCapableCommands[cmd.Name()] {
-			return fmt.Errorf("--json is not supported by %q; it works with search, info, list, inspect, outdated and doctor", cmd.Name())
+			return fmt.Errorf("--json is not supported by %q; it works with search, info, list, inspect, outdated, doctor, why and owns", cmd.Name())
 		}
 		return nil
 	},
@@ -73,6 +74,8 @@ var jsonCapableCommands = map[string]bool{
 	"inspect":  true,
 	"outdated": true,
 	"doctor":   true,
+	"why":      true,
+	"owns":     true,
 }
 
 // needsPacman reports whether a command requires an Arch system.
@@ -90,7 +93,7 @@ func init() {
 	rootCmd.PersistentFlags().BoolVarP(&yesFlag, "yes", "y", false, "skip Aurora's confirmation prompts (pacman runs with --noconfirm)")
 	rootCmd.PersistentFlags().BoolVarP(&conciseFlag, "concise", "c", false, "enable concise output mode (suppress teaching explanations and notes)")
 	rootCmd.PersistentFlags().BoolVarP(&quietFlag, "quiet", "q", false, "suppress informational output; warnings, errors and the plan shown before a confirmation are still printed")
-	rootCmd.PersistentFlags().BoolVar(&jsonFlag, "json", false, "emit machine-readable JSON instead of prose (search, info, list, inspect, outdated, doctor)")
+	rootCmd.PersistentFlags().BoolVar(&jsonFlag, "json", false, "emit machine-readable JSON instead of prose (search, info, list, inspect, outdated, doctor, why, owns)")
 
 	// Shell completion. Cobra registers a `completion` command automatically
 	// once it is not disabled, which is what makes `aurora <tab>` work for
@@ -142,6 +145,7 @@ func flagChanged(cmd *cobra.Command, name string) bool {
 // Execute runs the CLI and returns the process exit code.
 func Execute() {
 	aur.SetVersion(Version)
+	news.SetVersion(Version)
 	rootCmd.Version = Version
 
 	if err := rootCmd.Execute(); err != nil {

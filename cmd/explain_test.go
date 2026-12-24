@@ -82,3 +82,39 @@ func TestExplain_FullDescription(t *testing.T) {
 		t.Errorf("expected full teaching explanation in standard mode, got: %s", out)
 	}
 }
+
+func TestExplain_NewTopics(t *testing.T) {
+	tests := []struct {
+		topic    string
+		contains []string
+	}{
+		{
+			topic:    "pacnew",
+			contains: []string{".pacnew & .pacsave Files", "pacdiff", "aurora doctor"},
+		},
+		{
+			topic:    "why",
+			contains: []string{"Package Ownership & Dependency Reasons (-Qi / -Qo)", "aurora why", "pacman -Qi"},
+		},
+		{
+			topic:    "owns",
+			contains: []string{"Package Ownership & Dependency Reasons (-Qi / -Qo)", "aurora owns", "pacman -Qo"},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.topic, func(t *testing.T) {
+			conciseFlag = false
+			var err error
+			out := captureStdout(func() { err = explain(explainCmd, []string{tc.topic}) })
+			if err != nil {
+				t.Fatalf("unexpected error for topic %q: %v", tc.topic, err)
+			}
+			for _, want := range tc.contains {
+				if !strings.Contains(out, want) {
+					t.Errorf("topic %q output missing %q:\n%s", tc.topic, want, out)
+				}
+			}
+		})
+	}
+}

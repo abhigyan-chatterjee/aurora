@@ -30,8 +30,14 @@ type doctorCheck struct {
 	Detail string       `json:"detail"`
 }
 
-func doctor(cmd *cobra.Command, args []string) error {
-	checks := []doctorCheck{
+// Injectable hooks so unit tests stay offline and never inspect the host's /etc.
+var (
+	doctorFindPacnew = pacman.FindPacnewFiles
+	doctorChecksFunc = defaultDoctorChecks
+)
+
+func defaultDoctorChecks() []doctorCheck {
+	return []doctorCheck{
 		checkPacman(),
 		checkTool("git", "needed to clone AUR build files", true),
 		checkTool("makepkg", "needed to build AUR packages", true),
@@ -43,8 +49,13 @@ func doctor(cmd *cobra.Command, args []string) error {
 		checkAURReachable(),
 		checkCacheDir(),
 		checkOrphans(),
+		checkPacnew(),
 		checkConfig(),
 	}
+}
+
+func doctor(cmd *cobra.Command, args []string) error {
+	checks := doctorChecksFunc()
 
 	var failures, warnings int
 	for _, c := range checks {
@@ -209,6 +220,17 @@ func checkOrphans() doctorCheck {
 		fmt.Sprintf("%d orphan(s); run 'aurora autoremove' to clean up", len(orphans))}
 }
 
+func checkPacnew() doctorCheck {
+	files, err := doctorFindPacnew()
+	if err != nil {
+		return doctorCheck{"pacnew", statusWarn, "could not scan for .pacnew/.pacsave files: " + err.Error()}
+	}
+	if len(files) == 0 {
+		return doctorCheck{"pacnew", statusOK, "no .pacnew or .pacsave files found"}
+	}
+	return doctorCheck{"pacnew", statusWarn, fmt.Sprintf("%d file(s) found (%s); review with pacdiff or diff against the active config", len(files), strings.Join(files, ", "))}
+}
+
 func checkConfig() doctorCheck {
 	path, err := config.Path()
 	if err != nil {
@@ -239,7 +261,7 @@ var doctorCmd = &cobra.Command{
 	Short: "Check that this machine can use every Aurora feature",
 	Long: `Doctor verifies the things Aurora silently depends on: pacman and its tools,
 git, makepkg, sudo, version comparison, database freshness, AUR reachability, a
-writable build cache and a valid config file.
+writable build cache, .pacnew/.pacsave files and a valid config file.
 
 It changes nothing. Exits 1 when a required check fails.
 
