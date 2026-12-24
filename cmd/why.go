@@ -76,6 +76,18 @@ func parsePacmanQi(out string) whyInfo {
 	}
 }
 
+// isPacmanNotFound reports whether err is pacman reporting that the package
+// is not installed. Exit code 1 alone is not proof: a broken pacman.conf, a
+// missing database, or a permission failure can also exit 1 with a different
+// message. OutputC forces LC_ALL=C, where pacman always prints
+// "error: package '<pkg>' was not found" for a missing package.
+func isPacmanNotFound(err error) bool {
+	if err == nil {
+		return false
+	}
+	return run.IsExitCode(err, 1) && strings.Contains(strings.ToLower(err.Error()), "was not found")
+}
+
 func parsePacmanQiNameList(value string) []string {
 	value = strings.TrimSpace(value)
 	if value == "" || strings.EqualFold(value, "None") {
@@ -95,7 +107,7 @@ func why(cmd *cobra.Command, args []string) error {
 
 	out, err := whyRunPacmanQi(pkg)
 	if err != nil {
-		if run.IsExitCode(err, 1) {
+		if isPacmanNotFound(err) {
 			if jsonFlag {
 				if emitErr := ui.EmitJSON(whyJSON{
 					Package:     pkg,

@@ -3,7 +3,10 @@ package cmd
 import (
 	"fmt"
 	"strings"
+	"time"
 
+	"github.com/abhigyan-chatterjee/aurora/internal/aur"
+	"github.com/abhigyan-chatterjee/aurora/internal/resolve"
 	"github.com/abhigyan-chatterjee/aurora/internal/ui"
 	"github.com/abhigyan-chatterjee/aurora/internal/updates"
 	"github.com/spf13/cobra"
@@ -25,6 +28,7 @@ var (
 	outdatedReposFlag   bool
 	outdatedDevelFlag   bool
 	outdatedCollectFunc = updates.CollectWithOptions
+	outdatedNowFunc     = time.Now
 )
 
 type outdatedEntryJSON struct {
@@ -112,8 +116,23 @@ func outdated(cmd *cobra.Command, args []string) error {
 
 	ui.Out("\n%d update(s) available:\n", len(entries))
 	for _, e := range entries {
-		note := ""
-		if e.OutOfDate {
+		var note string
+		if e.Kind == updates.KindAUR && e.HasAURMeta {
+			// Surface the same health metadata the JSON output carries:
+			// orphaned status and the out-of-date date with relative age.
+			warnings := aur.CheckHealth(resolve.AURResult{
+				Name:       e.Name,
+				Maintainer: e.Maintainer,
+				OutOfDate:  e.OutOfDateSince,
+			}, outdatedNowFunc(), false)
+			if len(warnings) > 0 {
+				msgs := make([]string, 0, len(warnings))
+				for _, w := range warnings {
+					msgs = append(msgs, w.Message)
+				}
+				note = " (" + strings.Join(msgs, "; ") + ")"
+			}
+		} else if e.OutOfDate {
 			note = " (flagged out of date)"
 		}
 		ui.Out("  %-30s %-18s -> %-18s [%s]%s\n", e.Name, e.Current, e.Candidate, e.SourceLabel(), note)
@@ -129,6 +148,12 @@ var outdatedCmd = &cobra.Command{
 	Long: `Outdated checks the AUR and the configured repositories for upgrades and prints
 them. It changes nothing, needs no sudo, and exits 1 when updates are available so
 it can be used from scripts and cron.
+
+With --devel (or devel = true in the config), outdated also checks upstream git
+commits for installed -git AUR packages. The first time a -git package is seen
+on a --devel run, its current upstream commit is recorded as a baseline in
+devel.json and no upgrade is reported for it on that first run; future runs
+report an update only when upstream HEAD has moved past the recorded baseline.
 
 Examples:
   aurora outdated

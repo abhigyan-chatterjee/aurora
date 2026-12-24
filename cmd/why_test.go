@@ -14,11 +14,18 @@ import (
 
 func exitCodeErr(t *testing.T, code int) error {
 	t.Helper()
+	return exitCodeErrMsg(t, code, "command failed")
+}
+
+// exitCodeErrMsg returns a real typed exit-code error wrapped with msg,
+// mimicking run.OutputC embedding pacman's stderr in the error text.
+func exitCodeErrMsg(t *testing.T, code int, msg string) error {
+	t.Helper()
 	err := exec.Command("sh", "-c", fmt.Sprintf("exit %d", code)).Run()
 	if err == nil {
 		t.Fatalf("expected exit error for code %d", code)
 	}
-	return fmt.Errorf("command failed: %w", err)
+	return fmt.Errorf("%s: %w", msg, err)
 }
 
 func setupWhyMocks(t *testing.T) {
@@ -267,7 +274,7 @@ func TestWhyOptionalDependencyNotOrphan(t *testing.T) {
 func TestWhyNotInstalledReturnsError(t *testing.T) {
 	setupWhyMocks(t)
 	whyRunPacmanQi = func(string) ([]byte, error) {
-		return nil, exitCodeErr(t, 1)
+		return nil, exitCodeErrMsg(t, 1, "error: package 'nosuchpkg' was not found")
 	}
 	var err error
 	captureStdout(func() { err = why(whyCmd, []string{"nosuchpkg"}) })
@@ -296,7 +303,7 @@ func TestWhyNotInstalledJSON(t *testing.T) {
 	jsonFlag = true
 	ui.JSONMode = true
 	whyRunPacmanQi = func(string) ([]byte, error) {
-		return nil, exitCodeErr(t, 1)
+		return nil, exitCodeErrMsg(t, 1, "error: package 'nosuchpkg' was not found")
 	}
 	var err error
 	out := captureStdout(func() { err = why(whyCmd, []string{"nosuchpkg"}) })
@@ -396,4 +403,98 @@ func TestWhyUnknownReasonProse(t *testing.T) {
 	if !strings.Contains(out, "Installed by the system installer") || !strings.Contains(out, "Required by: git.") {
 		t.Errorf("expected unknown reason printed in plain English, got: %s", out)
 	}
+}
+
+func TestIsPacmanNotFound(t *testing.T) {
+	notFound := exitCodeErrMsg(t, 1, "error: package 'git' was not found")
+	configFail := exitCodeErrMsg(t, 1, "failed to initialize alpm library")
+	exit2NotFound := exitCodeErrMsg(t, 2, "error: package 'git' was not found")
+	plainNotFound := errors.New("error: package 'git' was not found")
+
+	cases := []struct {
+		name string
+		err  error
+		want bool
+	}{
+		{"exit 1 was not found", notFound, true},
+		{"exit 1 config failure", configFail, false},
+		{"exit 2 was not found", exit2NotFound, false},
+		{"plain string without exit code", plainNotFound, false},
+		{"nil error", nil, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := isPacmanNotFound(tc.err); got != tc.want {
+				t.Errorf("isPacmanNotFound(%v) = %v, want %v", tc.err, got, tc.want)
+			}
+		})
+	}
+	// Case-insensitivity: the check lowercases the error text.
+	mixedCase := exitCodeErrMsg(t, 1, "error: package 'git' Was Not Found")
+	if !isPacmanNotFound(mixedCase) {
+		t.Errorf("isPacmanNotFound must match \"was not found\" case-insensitively")
+	}
+}
+
+func TestWhyPacmanConfigFailureNotMisreportedAsNotInstalled(t *testing.T) {
+	t.Run("json mode returns real error", func(t *testing.T) {
+		setupWhyMocks(t)
+		jsonFlag = true
+		ui.JSONMode = true
+		whyRunPacmanQi = func(string) ([]byte, error) {
+			return nil, exitCodeErrMsg(t, 1, "failed to initialize alpm library")
+		}
+		var err error
+		out := captureStdout(func() { err = why(whyCmd, []string{"bash"}) })
+		if err == nil {
+			t.Fatal("expected a real error for a pacman config failure, got nil")
+		}
+		var silent *silentExitError
+		if errors.As(err, &silent) {
+			t.Errorf("config failure must not return *silentExitError, got code %d (%v)", silent.ExitCode(), err)
+		}
+		if strings.Contains(out, `"installed": false`) {
+			t.Errorf("config failure must not emit installed:false JSON, got: %s", out)
+		}
+		if !strings.Contains(err.Error(), "failed to initialize alpm library") {
+			t.Errorf("error should preserve the pacman failure, got: %v", err)
+		}
+	})
+	t.Run("config file failure returns real error", func(t *testing.T) {
+		setupWhyMocks(t)
+		jsonFlag = true
+		ui.JSONMode = true
+		whyRunPacmanQi = func(string) ([]byte, error) {
+			return nil, exitCodeErrMsg(t, 1, "config file /etc/pacman.conf could not be read")
+		}
+		var err error
+		out := captureStdout(func() { err = why(whyCmd, []string{"bash"}) })
+		if err == nil {
+			t.Fatal("expected a real error for a pacman.conf failure, got nil")
+		}
+		var silent *silentExitError
+		if errors.As(err, &silent) {
+			t.Errorf("config failure must not return *silentExitError, got code %d (%v)", silent.ExitCode(), err)
+		}
+		if strings.Contains(out, `"installed": false`) {
+			t.Errorf("config failure must not emit installed:false JSON, got: %s", out)
+		}
+	})
+	t.Run("human mode does not claim not installed", func(t *testing.T) {
+		setupWhyMocks(t)
+		whyRunPacmanQi = func(string) ([]byte, error) {
+			return nil, exitCodeErrMsg(t, 1, "failed to initialize alpm library")
+		}
+		var err error
+		captureStdout(func() { err = why(whyCmd, []string{"bash"}) })
+		if err == nil {
+			t.Fatal("expected a real error for a pacman config failure, got nil")
+		}
+		if strings.Contains(err.Error(), "is not installed") {
+			t.Errorf("config failure must not be reported as not installed, got: %v", err)
+		}
+		if !strings.Contains(err.Error(), "failed to initialize alpm library") {
+			t.Errorf("error should preserve the pacman failure, got: %v", err)
+		}
+	})
 }

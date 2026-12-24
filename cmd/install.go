@@ -21,6 +21,8 @@ import (
 var (
 	installNowFunc          = time.Now
 	installRecordDevel      = devel.RecordInstalled
+	installBuildDateFunc    = pacman.InstalledBuildDate
+	installAURFunc          = aur.InstallAUR
 	installAURInfoBatchFunc = aur.GetAURInfoBatch
 	installRepoMapFunc      = pacman.RepoMap
 	installResolveOrderFunc = aur.ResolveBuildOrder
@@ -115,17 +117,9 @@ func install(cmd *cobra.Command, args []string) error {
 	}
 
 	for _, item := range aurPlan {
-		err := aur.InstallAUR(item.Name, aur.BuildOptions{
-			Diff:   installDiffFlag || appConfig.PKGBUILDDiff,
-			Review: installReviewer(item.Name, reader),
-		})
+		err := installAURPackage(item, reader)
 		switch {
 		case err == nil:
-			if devel.IsDevelPackage(item.Name) {
-				if derr := installRecordDevel(item.Name); derr != nil && appConfig.Devel {
-					ui.Warn("could not record -git revision for %s: %v", item.Name, derr)
-				}
-			}
 		case errors.Is(err, aur.ErrReviewDeclined):
 			ui.Out("Skipped building %s.\n", item.Name)
 		default:
@@ -134,6 +128,46 @@ func install(cmd *cobra.Command, args []string) error {
 	}
 
 	return errors.Join(append(nameErrs, append(resolveErrs, installErrs...)...)...)
+}
+
+// shouldRecordDevelInstall reports whether a successful build actually
+// installed or reinstalled the package, by comparing the package build date
+// captured before and after the build. makepkg -si --needed exits 0 without
+// installing anything when the built version is already current, so a
+// zero exit alone does not prove the new upstream SHA is what is installed.
+// InstalledBuildDate returns ("", nil) for a package that is not installed,
+// so an empty before-date with a non-empty after-date means a fresh install.
+func shouldRecordDevelInstall(beforeDate string, beforeErr error, afterDate string, afterErr error) bool {
+	return beforeErr == nil && afterErr == nil && afterDate != "" && (beforeDate == "" || afterDate != beforeDate)
+}
+
+// installAURPackage builds one AUR package and, when devel tracking is
+// enabled and the package is a -git package that was actually installed,
+// records its built revision. When devel tracking is disabled it performs
+// zero devel state work: no build-date probes and no recording.
+func installAURPackage(item installPlanItem, reader *bufio.Reader) error {
+	trackDevel := appConfig.Devel && devel.IsDevelPackage(item.Name)
+	var beforeDate string
+	var beforeErr error
+	if trackDevel {
+		beforeDate, beforeErr = installBuildDateFunc(item.Name)
+	}
+	err := installAURFunc(item.Name, aur.BuildOptions{
+		Diff:   installDiffFlag || appConfig.PKGBUILDDiff,
+		Review: installReviewer(item.Name, reader),
+	})
+	if err != nil {
+		return err
+	}
+	if trackDevel {
+		afterDate, afterErr := installBuildDateFunc(item.Name)
+		if shouldRecordDevelInstall(beforeDate, beforeErr, afterDate, afterErr) {
+			if derr := installRecordDevel(item.Name); derr != nil {
+				ui.Warn("could not record -git revision for %s: %v", item.Name, derr)
+			}
+		}
+	}
+	return nil
 }
 
 // installReviewer returns the PKGBUILD review callback for --inspect, or nil
