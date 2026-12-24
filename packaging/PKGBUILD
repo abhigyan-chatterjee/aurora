@@ -1,0 +1,51 @@
+# Maintainer: Aurora contributors <https://github.com/abhigyan-chatterjee/aurora>
+pkgname=aurora-pkg-bin
+pkgver=0.7.0
+pkgrel=1
+pkgdesc="Arch Linux package workflow assistant wrapping pacman and the AUR"
+arch=('x86_64' 'aarch64')
+url="https://github.com/abhigyan-chatterjee/aurora"
+license=('GPL-3.0-or-later')
+depends=('pacman' 'git' 'sudo')
+optdepends=(
+  'pacman-contrib: repository upgrade checks (checkupdates) and pacdiff support'
+  'fakeroot: required by makepkg for building AUR packages'
+)
+provides=('aurora')
+conflicts=('aurora')
+options=('!debug' '!strip')
+
+source_x86_64=("${pkgname}-${pkgver}-x86_64::${url}/releases/download/v${pkgver}/aurora-linux-amd64")
+source_aarch64=("${pkgname}-${pkgver}-aarch64::${url}/releases/download/v${pkgver}/aurora-linux-arm64")
+
+# Replace SKIP with the matching release .sha256 digests when submitting to AUR
+# (for example, by running `updpkgsums`).
+sha256sums_x86_64=('SKIP')
+sha256sums_aarch64=('SKIP')
+
+package() {
+  install -Dm755 "${srcdir}/${pkgname}-${pkgver}-${CARCH}" "${pkgdir}/usr/bin/aurora"
+
+  # Prefer pre-generated completion files (used by CI when cross-packaging
+  # aarch64 on an x86_64 host) without requiring them in source=().
+  local comp_dir=""
+  if [[ -f "${srcdir}/aurora.bash" && -f "${srcdir}/_aurora" && -f "${srcdir}/aurora.fish" ]]; then
+    comp_dir="${srcdir}"
+  elif [[ -f "${startdir}/aurora.bash" && -f "${startdir}/_aurora" && -f "${startdir}/aurora.fish" ]]; then
+    comp_dir="${startdir}"
+  fi
+
+  if [[ -n "${comp_dir}" ]]; then
+    install -Dm644 "${comp_dir}/aurora.bash" "${pkgdir}/usr/share/bash-completion/completions/aurora"
+    install -Dm644 "${comp_dir}/_aurora" "${pkgdir}/usr/share/zsh/site-functions/_aurora"
+    install -Dm644 "${comp_dir}/aurora.fish" "${pkgdir}/usr/share/fish/vendor_completions.d/aurora.fish"
+  elif [[ "${CARCH}" == "$(uname -m)" && -x "${pkgdir}/usr/bin/aurora" ]]; then
+    local bash_comp="${pkgdir}/usr/share/bash-completion/completions/aurora"
+    local zsh_comp="${pkgdir}/usr/share/zsh/site-functions/_aurora"
+    local fish_comp="${pkgdir}/usr/share/fish/vendor_completions.d/aurora.fish"
+    install -d "$(dirname "${bash_comp}")" "$(dirname "${zsh_comp}")" "$(dirname "${fish_comp}")"
+    "${pkgdir}/usr/bin/aurora" completion bash > "${bash_comp}" && chmod 644 "${bash_comp}" || rm -f "${bash_comp}"
+    "${pkgdir}/usr/bin/aurora" completion zsh > "${zsh_comp}" && chmod 644 "${zsh_comp}" || rm -f "${zsh_comp}"
+    "${pkgdir}/usr/bin/aurora" completion fish > "${fish_comp}" && chmod 644 "${fish_comp}" || rm -f "${fish_comp}"
+  fi
+}

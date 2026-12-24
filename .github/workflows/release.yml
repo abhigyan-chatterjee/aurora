@@ -132,6 +132,43 @@ jobs:
 
           ls -l dist
 
+      - name: Build Arch Linux packages (.pkg.tar.zst)
+        if: steps.semver.outputs.skip != 'true'
+        run: |
+          set -euo pipefail
+          VERSION="${{ steps.semver.outputs.version }}"
+
+          # makepkg refuses to run as root; create a dedicated builder user.
+          id -u builder >/dev/null 2>&1 || useradd -m builder
+
+          rm -rf /tmp/pkgbuild
+          mkdir -p /tmp/pkgbuild
+          cp packaging/PKGBUILD /tmp/pkgbuild/PKGBUILD
+          sed -i "s/^pkgver=.*/pkgver=${VERSION}/" /tmp/pkgbuild/PKGBUILD
+
+          # Generate shell completions once from the amd64 binary so aarch64
+          # packages cross-built on x86_64 include identical completions.
+          ./dist/aurora-linux-amd64 completion bash > /tmp/pkgbuild/aurora.bash
+          ./dist/aurora-linux-amd64 completion zsh > /tmp/pkgbuild/_aurora
+          ./dist/aurora-linux-amd64 completion fish > /tmp/pkgbuild/aurora.fish
+
+          # Stage binaries under the exact local filenames declared in PKGBUILD
+          # so makepkg uses them directly without downloading from GitHub.
+          cp dist/aurora-linux-amd64 "/tmp/pkgbuild/aurora-pkg-bin-${VERSION}-x86_64"
+          cp dist/aurora-linux-arm64 "/tmp/pkgbuild/aurora-pkg-bin-${VERSION}-aarch64"
+          chown -R builder:builder /tmp/pkgbuild
+
+          for arch in x86_64 aarch64; do
+            runuser -u builder -- bash -c "cd /tmp/pkgbuild && env CARCH=${arch} PKGEXT='.pkg.tar.zst' makepkg -f --nodeps --skipinteg"
+            pkg_file="/tmp/pkgbuild/aurora-pkg-bin-${VERSION}-1-${arch}.pkg.tar.zst"
+            cp "${pkg_file}" "dist/aurora-${arch}.pkg.tar.zst"
+            ( cd dist && sha256sum "aurora-${arch}.pkg.tar.zst" > "aurora-${arch}.pkg.tar.zst.sha256" )
+            pacman -Qp "dist/aurora-${arch}.pkg.tar.zst"
+            pacman -Qlp "dist/aurora-${arch}.pkg.tar.zst" | grep -E '(usr/bin/aurora|bash-completion|site-functions|vendor_completions)'
+          done
+
+          ls -l dist
+
       - name: Create Git tag and publish GitHub Release
         if: steps.semver.outputs.skip != 'true'
         env:
@@ -150,5 +187,9 @@ jobs:
             dist/aurora-linux-arm64.sha256 \
             dist/aurora \
             dist/aurora.sha256 \
+            dist/aurora-x86_64.pkg.tar.zst \
+            dist/aurora-x86_64.pkg.tar.zst.sha256 \
+            dist/aurora-aarch64.pkg.tar.zst \
+            dist/aurora-aarch64.pkg.tar.zst.sha256 \
             --title "Aurora $TAG" \
             --generate-notes

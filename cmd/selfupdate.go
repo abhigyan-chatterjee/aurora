@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/abhigyan-chatterjee/aurora/internal/pacman"
+	"github.com/abhigyan-chatterjee/aurora/internal/run"
 	"github.com/abhigyan-chatterjee/aurora/internal/ui"
 	"github.com/spf13/cobra"
 )
@@ -29,9 +30,42 @@ var (
 var (
 	githubLatestReleaseURL = "https://api.github.com/repos/abhigyan-chatterjee/aurora/releases/latest"
 	executablePathFn       = os.Executable
+	pacmanOwnerFn          = defaultPacmanOwner
 	// currentArch is a variable so tests can simulate a non-amd64 machine.
 	currentArch = runtime.GOARCH
 )
+
+// defaultPacmanOwner returns the pacman package owning path, if any.
+// It fails open so missing pacman or query errors never block self-update.
+func defaultPacmanOwner(path string) (string, bool) {
+	if resolved, err := filepath.EvalSymlinks(path); err == nil {
+		path = resolved
+	}
+	out, err := run.OutputC(run.QueryTimeout, "pacman", "-Qoq", "--", path)
+	if err != nil {
+		return "", false
+	}
+	trimmed := strings.TrimSpace(string(out))
+	if trimmed == "" {
+		return "", false
+	}
+	pkgName := strings.TrimSpace(strings.SplitN(trimmed, "\n", 2)[0])
+	if pkgName == "" {
+		return "", false
+	}
+	return pkgName, true
+}
+
+func pacmanArch(goarch string) string {
+	switch goarch {
+	case "amd64":
+		return "x86_64"
+	case "arm64":
+		return "aarch64"
+	default:
+		return goarch
+	}
+}
 
 type githubRelease struct {
 	TagName string        `json:"tag_name"`
@@ -323,6 +357,18 @@ func fallbackGoInstall(reader *bufio.Reader) error {
 func selfUpdate(cmd *cobra.Command, args []string) error {
 	reader := bufio.NewReader(os.Stdin)
 	currentVer := rootCmd.Version
+
+	if !selfUpdateCheckFlag && !selfUpdateForceFlag {
+		if exePath, err := executablePathFn(); err == nil {
+			if resolved, rErr := filepath.EvalSymlinks(exePath); rErr == nil {
+				exePath = resolved
+			}
+			if pkgName, owned := pacmanOwnerFn(exePath); owned {
+				upgradeCmd := fmt.Sprintf("sudo pacman -U https://github.com/abhigyan-chatterjee/aurora/releases/latest/download/aurora-%s.pkg.tar.zst", pacmanArch(currentArch))
+				return fmt.Errorf("%s is managed by pacman package %q.\nUpgrade it with pacman instead:\n  %s\nUse --force to overwrite it anyway.", exePath, pkgName, upgradeCmd)
+			}
+		}
+	}
 
 	ui.Out("Checking for Aurora updates (current version: v%s)...\n", currentVer)
 

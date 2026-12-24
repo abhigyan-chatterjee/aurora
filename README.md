@@ -164,7 +164,21 @@ Run `aurora doctor` to confirm the file was picked up.
 
 ## Installation
 
-### 1. Download Pre-built Binary (Recommended)
+### 1. Install on Arch Linux (pacman)
+
+Install the latest `.pkg.tar.zst` package directly with `pacman` (includes shell completions for bash, zsh, and fish):
+
+```sh
+# x86_64
+sudo pacman -U https://github.com/abhigyan-chatterjee/aurora/releases/latest/download/aurora-x86_64.pkg.tar.zst
+
+# aarch64
+sudo pacman -U https://github.com/abhigyan-chatterjee/aurora/releases/latest/download/aurora-aarch64.pkg.tar.zst
+```
+
+You can also build and install the package locally from [`packaging/PKGBUILD`](packaging/PKGBUILD) with `makepkg -si`.
+
+### 2. Download Pre-built Binary (Recommended)
 
 Download the binary for your architecture from the [releases page](https://github.com/abhigyan-chatterjee/aurora/releases):
 
@@ -177,7 +191,7 @@ Verify it against the matching `.sha256` file, then:
 sudo install -m 755 aurora-linux-amd64 /usr/local/bin/aurora
 ```
 
-### 2. Install with Go
+### 3. Install with Go
 
 Requires Go 1.25.6 or newer:
 
@@ -185,7 +199,7 @@ Requires Go 1.25.6 or newer:
 go install github.com/abhigyan-chatterjee/aurora@latest
 ```
 
-### 3. Build from Source
+### 4. Build from Source
 
 ```bash
 git clone https://github.com/abhigyan-chatterjee/aurora.git
