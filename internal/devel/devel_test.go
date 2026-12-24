@@ -8,6 +8,7 @@ import (
 	"reflect"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
@@ -108,7 +109,7 @@ source=(
 	got := ExtractGitSources(pkgbuild)
 	want := []GitSource{
 		{URL: "https://github.com/example/plain.git", Ref: "HEAD"},
-		{URL: "https://github.com/example/renamed.git", Ref: "refs/heads/main"},
+		{URL: "https://github.com/example/renamed.git", Ref: "refs/heads/main", LocalName: "mytool"},
 		{URL: "ssh://git@github.com/example/sshrepo.git", Ref: "HEAD"},
 		{URL: "https://github.com/example/signed1.git", Ref: "refs/heads/dev"},
 		{URL: "https://github.com/example/signed2.git", Ref: "refs/heads/next"},
@@ -375,7 +376,8 @@ func TestCheckSemantics(t *testing.T) {
 }
 
 func TestRecordInstalled(t *testing.T) {
-	setupTestEnv(t)
+	_, cacheDir := setupTestEnv(t)
+	writeLocalPKGBUILD(t, cacheDir, "tool-git", `source=("git+https://example.com/tool.git#branch=main")`)
 
 	called := false
 	fetchPKGBUILDFunc = func(pkg string) (string, error) {
@@ -383,7 +385,7 @@ func TestRecordInstalled(t *testing.T) {
 		return `source=("git+https://example.com/tool.git#branch=main")`, nil
 	}
 	// RecordInstalled must resolve the built SHA locally and must never
-	// query the remote after the build.
+	// query the remote or fetch a PKGBUILD after the build.
 	lsRemoteCalled := false
 	lsRemoteFunc = func(repoURL, ref string) (string, error) {
 		lsRemoteCalled = true
@@ -404,9 +406,12 @@ func TestRecordInstalled(t *testing.T) {
 		t.Fatal("RecordInstalled should not fetch PKGBUILD for non-devel package")
 	}
 
-	// Devel package records the locally built SHA.
+	// Devel package records the locally built SHA from the local PKGBUILD.
 	if err := RecordInstalled("tool-git"); err != nil {
 		t.Fatalf("RecordInstalled(tool-git) failed: %v", err)
+	}
+	if called {
+		t.Fatal("RecordInstalled fetched a PKGBUILD from the network; it must use only local sources")
 	}
 	if lsRemoteCalled {
 		t.Fatal("RecordInstalled must not query the remote after the build")
@@ -424,6 +429,9 @@ func TestRecordInstalled(t *testing.T) {
 	resolveBuiltSHAFunc = func(string, GitSource) (string, error) { return testSHA2, nil }
 	if err := RecordInstalled("tool-git"); err != nil {
 		t.Fatalf("RecordInstalled update failed: %v", err)
+	}
+	if called {
+		t.Fatal("RecordInstalled update fetched a PKGBUILD from the network")
 	}
 	state, err = LoadState()
 	if err != nil {
@@ -733,6 +741,90 @@ func initGitRepoAt(t *testing.T, dir string) string {
 	return gitOutput(t, dir, "rev-parse", "HEAD")
 }
 
+func writeLocalPKGBUILD(t *testing.T, cacheDir, pkg, content string) {
+	t.Helper()
+	dir := filepath.Join(cacheDir, pkg)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatalf("MkdirAll pkg dir: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "PKGBUILD"), []byte(content), 0o644); err != nil {
+		t.Fatalf("WriteFile PKGBUILD: %v", err)
+	}
+}
+
+func setRemoteOrigin(t *testing.T, dir, url string) {
+	t.Helper()
+	gitOutput(t, dir, "config", "remote.origin.url", url)
+}
+
+func runGit(t *testing.T, args ...string) {
+	t.Helper()
+	cmd := exec.Command("git", args...)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("git %v failed: %v\n%s", args, err, out)
+	}
+}
+
+func cloneGitRepo(t *testing.T, src, dst string, extra ...string) {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
+		t.Fatalf("MkdirAll clone parent: %v", err)
+	}
+	args := append([]string{"clone", "-q"}, extra...)
+	args = append(args, src, dst)
+	runGit(t, args...)
+}
+
+// initPackagingRepo turns pkgDir itself into a git repository (the AUR
+// packaging repo makepkg clones the PKGBUILD from) holding a commit distinct
+// from any upstream commit, and returns its SHA. ResolveBuiltSHA must never
+// return this SHA for an upstream source.
+func initPackagingRepo(t *testing.T, pkgDir string) string {
+	t.Helper()
+	if err := os.MkdirAll(pkgDir, 0o755); err != nil {
+		t.Fatalf("MkdirAll pkgDir: %v", err)
+	}
+	for _, args := range [][]string{
+		{"init", "-q"},
+		{"config", "user.email", "test@example.com"},
+		{"config", "user.name", "Test"},
+		{"config", "commit.gpgsign", "false"},
+	} {
+		gitOutput(t, pkgDir, args...)
+	}
+	if err := os.WriteFile(filepath.Join(pkgDir, "packaging.txt"), []byte("packaging\n"), 0o644); err != nil {
+		t.Fatalf("WriteFile packaging.txt: %v", err)
+	}
+	gitOutput(t, pkgDir, "add", "packaging.txt")
+	gitOutput(t, pkgDir, "commit", "-qm", "packaging")
+	return gitOutput(t, pkgDir, "rev-parse", "HEAD")
+}
+
+// makeUpstreamTwoBranches creates a local upstream repo whose main branch and
+// dev branch point at different commits, returning (dir, mainSHA, devSHA).
+// HEAD is left on main, so a bare clone's HEAD resolves to mainSHA.
+func makeUpstreamTwoBranches(t *testing.T, cacheDir string) (string, string, string) {
+	t.Helper()
+	upstream := filepath.Join(cacheDir, "upstream-two-branch")
+	initGitRepoAt(t, upstream)
+	if branch := gitOutput(t, upstream, "rev-parse", "--abbrev-ref", "HEAD"); branch != "main" {
+		gitOutput(t, upstream, "branch", "-m", "main")
+	}
+	mainSHA := gitOutput(t, upstream, "rev-parse", "HEAD")
+	gitOutput(t, upstream, "checkout", "-q", "-b", "dev")
+	if err := os.WriteFile(filepath.Join(upstream, "dev.txt"), []byte("dev\n"), 0o644); err != nil {
+		t.Fatalf("WriteFile dev.txt: %v", err)
+	}
+	gitOutput(t, upstream, "add", "dev.txt")
+	gitOutput(t, upstream, "commit", "-qm", "dev")
+	devSHA := gitOutput(t, upstream, "rev-parse", "HEAD")
+	gitOutput(t, upstream, "checkout", "-q", "main")
+	if mainSHA == devSHA {
+		t.Fatalf("test setup: main and dev SHAs must differ, both %q", mainSHA)
+	}
+	return upstream, mainSHA, devSHA
+}
+
 func TestResolveBuiltSHA_RealGitRepos(t *testing.T) {
 	if _, err := exec.LookPath("git"); err != nil {
 		t.Skip("git not available")
@@ -740,63 +832,298 @@ func TestResolveBuiltSHA_RealGitRepos(t *testing.T) {
 	_, cacheDir := setupTestEnv(t)
 	resolveBuiltSHAFunc = defaultResolveBuiltSHA
 
-	writePkgbuild := func(pkg, content string) {
-		t.Helper()
-		dir := filepath.Join(cacheDir, pkg)
-		if err := os.MkdirAll(dir, 0o755); err != nil {
-			t.Fatalf("MkdirAll pkg dir: %v", err)
-		}
-		if err := os.WriteFile(filepath.Join(dir, "PKGBUILD"), []byte(content), 0o644); err != nil {
-			t.Fatalf("WriteFile PKGBUILD: %v", err)
-		}
-	}
-
-	// Working tree at <pkg>/src/<repo-without-.git>.
-	writePkgbuild("tool-git", `source=("git+https://example.com/tool.git")`)
-	wantTool := initGitRepoAt(t, filepath.Join(cacheDir, "tool-git", "src", "tool"))
+	// Working checkout at <pkg>/src/<repo> (basename stripped of .git) with a
+	// matching remote origin.
+	writeLocalPKGBUILD(t, cacheDir, "tool-git", `source=("git+https://example.com/tool.git")`)
+	toolDir := filepath.Join(cacheDir, "tool-git", "src", "tool")
+	wantTool := initGitRepoAt(t, toolDir)
+	setRemoteOrigin(t, toolDir, "https://example.com/tool.git")
 	if got, err := ResolveBuiltSHA("tool-git", GitSource{URL: "https://example.com/tool.git", Ref: "HEAD"}); err != nil || got != wantTool {
 		t.Errorf("src/tool: got (%q, %v), want (%q, nil)", got, err, wantTool)
 	}
 
-	// Working tree at <pkg>/<repo-with-.git>.
-	writePkgbuild("suffix-git", `source=("git+https://example.com/suffix.git")`)
-	wantSuffix := initGitRepoAt(t, filepath.Join(cacheDir, "suffix-git", "suffix.git"))
+	// Bare mirror at <pkg>/<repo> (Priority 2), no working checkout.
+	writeLocalPKGBUILD(t, cacheDir, "suffix-git", `source=("git+https://example.com/suffix.git")`)
+	upstreamSuffix := filepath.Join(cacheDir, "upstream-suffix")
+	wantSuffix := initGitRepoAt(t, upstreamSuffix)
+	bareSuffix := filepath.Join(cacheDir, "suffix-git", "suffix")
+	cloneGitRepo(t, upstreamSuffix, bareSuffix, "--bare")
+	setRemoteOrigin(t, bareSuffix, "https://example.com/suffix.git")
 	if got, err := ResolveBuiltSHA("suffix-git", GitSource{URL: "https://example.com/suffix.git", Ref: "HEAD"}); err != nil || got != wantSuffix {
-		t.Errorf("pkg/suffix.git: got (%q, %v), want (%q, nil)", got, err, wantSuffix)
+		t.Errorf("bare mirror suffix: got (%q, %v), want (%q, nil)", got, err, wantSuffix)
 	}
 
-	// Explicit rename prefix: clone lives under the rename, not the basename.
-	writePkgbuild("renamed-git", `source=("customname::git+https://example.com/orig.git")`)
-	wantRenamed := initGitRepoAt(t, filepath.Join(cacheDir, "renamed-git", "src", "customname"))
-	if got, err := ResolveBuiltSHA("renamed-git", GitSource{URL: "https://example.com/orig.git", Ref: "HEAD"}); err != nil || got != wantRenamed {
+	// Explicit rename prefix (LocalName): clone lives under the rename, not
+	// the basename.
+	writeLocalPKGBUILD(t, cacheDir, "renamed-git", `source=("customname::git+https://example.com/orig.git")`)
+	renamedDir := filepath.Join(cacheDir, "renamed-git", "src", "customname")
+	wantRenamed := initGitRepoAt(t, renamedDir)
+	setRemoteOrigin(t, renamedDir, "https://example.com/orig.git")
+	if got, err := ResolveBuiltSHA("renamed-git", GitSource{URL: "https://example.com/orig.git", Ref: "HEAD", LocalName: "customname"}); err != nil || got != wantRenamed {
 		t.Errorf("rename customname: got (%q, %v), want (%q, nil)", got, err, wantRenamed)
 	}
 
-	// Bare repo at <pkg>/src/<repo-with-.git>.
-	writePkgbuild("bare-git", `source=("git+https://example.com/bare.git")`)
-	bareDir := filepath.Join(cacheDir, "bare-git", "src", "bare.git")
-	if err := os.MkdirAll(filepath.Dir(bareDir), 0o755); err != nil {
-		t.Fatalf("MkdirAll bare parent: %v", err)
+	// Rename derivation from the local PKGBUILD when the caller did not carry
+	// LocalName (e.g. a hand-built GitSource).
+	writeLocalPKGBUILD(t, cacheDir, "renamed2-git", `source=("othername::git+https://example.com/orig2.git")`)
+	otherDir := filepath.Join(cacheDir, "renamed2-git", "src", "othername")
+	wantOther := initGitRepoAt(t, otherDir)
+	setRemoteOrigin(t, otherDir, "https://example.com/orig2.git")
+	if got, err := ResolveBuiltSHA("renamed2-git", GitSource{URL: "https://example.com/orig2.git", Ref: "HEAD"}); err != nil || got != wantOther {
+		t.Errorf("derived rename othername: got (%q, %v), want (%q, nil)", got, err, wantOther)
 	}
-	clone := exec.Command("git", "clone", "--bare", "-q", filepath.Join(cacheDir, "tool-git", "src", "tool"), bareDir)
-	if out, err := clone.CombinedOutput(); err != nil {
-		t.Fatalf("git clone --bare failed: %v\n%s", err, out)
-	}
+
+	// Bare mirror at <pkg>/<repo> cloned from the tool working tree.
+	writeLocalPKGBUILD(t, cacheDir, "bare-git", `source=("git+https://example.com/bare.git")`)
+	bareDir := filepath.Join(cacheDir, "bare-git", "bare")
+	cloneGitRepo(t, toolDir, bareDir, "--bare")
+	setRemoteOrigin(t, bareDir, "https://example.com/bare.git")
 	if got, err := ResolveBuiltSHA("bare-git", GitSource{URL: "https://example.com/bare.git", Ref: "HEAD"}); err != nil || got != wantTool {
-		t.Errorf("bare repo: got (%q, %v), want (%q, nil)", got, err, wantTool)
+		t.Errorf("bare mirror: got (%q, %v), want (%q, nil)", got, err, wantTool)
 	}
 
 	// No clone at all: a clear error, not a guessed SHA.
-	writePkgbuild("missing-git", `source=("git+https://example.com/missing.git")`)
+	writeLocalPKGBUILD(t, cacheDir, "missing-git", `source=("git+https://example.com/missing.git")`)
 	if _, err := ResolveBuiltSHA("missing-git", GitSource{URL: "https://example.com/missing.git", Ref: "HEAD"}); err == nil {
 		t.Error("expected an error when no local clone exists")
 	}
 }
 
-func TestRecordInstalledWithFallback(t *testing.T) {
-	setupTestEnv(t)
+func TestResolveBuiltSHA_WorkingCheckoutBeatsBareMirrorAndPackagingRepo(t *testing.T) {
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git not available")
+	}
+	_, cacheDir := setupTestEnv(t)
+	resolveBuiltSHAFunc = defaultResolveBuiltSHA
 
+	upstream, mainSHA, devSHA := makeUpstreamTwoBranches(t, cacheDir)
+
+	const pkg = "beat-git"
+	const repoURL = "https://example.com/repo.git"
+	pkgDir := filepath.Join(cacheDir, pkg)
+	writeLocalPKGBUILD(t, cacheDir, pkg, `source=("git+https://example.com/repo.git#branch=dev")`)
+
+	// Bare mirror at <pkg>/repo whose HEAD points at main (aaa...).
+	bareDir := filepath.Join(pkgDir, "repo")
+	cloneGitRepo(t, upstream, bareDir, "--bare")
+	setRemoteOrigin(t, bareDir, repoURL)
+
+	// Working checkout at <pkg>/src/repo on #branch=dev (bbb...), cloned from
+	// the bare mirror exactly as makepkg does, so its origin is the mirror
+	// path and the mirror's origin is the https URL.
+	checkoutDir := filepath.Join(pkgDir, "src", "repo")
+	cloneGitRepo(t, bareDir, checkoutDir, "--branch", "dev")
+
+	// The packaging repo at <pkgDir>/.git holds a third, unrelated commit.
+	packagingSHA := initPackagingRepo(t, pkgDir)
+
+	got, err := ResolveBuiltSHA(pkg, GitSource{URL: repoURL, Ref: "refs/heads/dev"})
+	if err != nil {
+		t.Fatalf("ResolveBuiltSHA: %v", err)
+	}
+	if got != devSHA {
+		t.Errorf("ResolveBuiltSHA = %q, want working-checkout dev SHA %q (bare HEAD/main = %q, packaging = %q)", got, devSHA, mainSHA, packagingSHA)
+	}
+	if got == mainSHA {
+		t.Error("ResolveBuiltSHA returned the bare mirror HEAD (main) instead of the checked-out dev commit")
+	}
+	if got == packagingSHA {
+		t.Error("ResolveBuiltSHA returned the AUR packaging repository SHA")
+	}
+}
+
+func TestResolveBuiltSHA_OnlyPackagingGitErrors(t *testing.T) {
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git not available")
+	}
+	_, cacheDir := setupTestEnv(t)
+	resolveBuiltSHAFunc = defaultResolveBuiltSHA
+
+	const pkg = "lonely-git"
+	pkgDir := filepath.Join(cacheDir, pkg)
+	writeLocalPKGBUILD(t, cacheDir, pkg, `source=("git+https://example.com/repo.git")`)
+	// Only <pkgDir>/.git (the packaging repo) exists: no src checkout, no
+	// bare mirror. The packaging SHA must never be guessed as upstream.
+	initPackagingRepo(t, pkgDir)
+
+	if got, err := ResolveBuiltSHA(pkg, GitSource{URL: "https://example.com/repo.git", Ref: "HEAD"}); err == nil {
+		t.Errorf("expected an error with only the packaging .git present, got SHA %q", got)
+	}
+}
+
+func TestResolveBuiltSHA_BareMirrorBranchAndOriginChecks(t *testing.T) {
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git not available")
+	}
+	_, cacheDir := setupTestEnv(t)
+	resolveBuiltSHAFunc = defaultResolveBuiltSHA
+
+	upstream, mainSHA, devSHA := makeUpstreamTwoBranches(t, cacheDir)
+
+	const pkg = "barebranch-git"
+	const repoURL = "https://example.com/repo.git"
+	pkgDir := filepath.Join(cacheDir, pkg)
+	writeLocalPKGBUILD(t, cacheDir, pkg, `source=("git+https://example.com/repo.git#branch=dev")`)
+	bareDir := filepath.Join(pkgDir, "repo")
+	cloneGitRepo(t, upstream, bareDir, "--bare")
+	setRemoteOrigin(t, bareDir, repoURL)
+
+	// Bare fallback resolves the requested branch, NOT bare HEAD (main).
+	if got, err := ResolveBuiltSHA(pkg, GitSource{URL: repoURL, Ref: "refs/heads/dev"}); err != nil || got != devSHA {
+		t.Errorf("bare refs/heads/dev: got (%q, %v), want (%q, nil)", got, err, devSHA)
+	}
+	if got, err := ResolveBuiltSHA(pkg, GitSource{URL: repoURL, Ref: "HEAD"}); err != nil || got != mainSHA {
+		t.Errorf("bare HEAD: got (%q, %v), want (%q, nil)", got, err, mainSHA)
+	}
+
+	// A mismatched remote.origin.url in the bare mirror is rejected.
+	setRemoteOrigin(t, bareDir, "https://example.com/wrong.git")
+	if got, err := ResolveBuiltSHA(pkg, GitSource{URL: repoURL, Ref: "refs/heads/dev"}); err == nil {
+		t.Errorf("expected an error for mismatched bare origin, got SHA %q", got)
+	}
+
+	// A working checkout whose origin does not identify the requested repo
+	// is likewise rejected (and there is no bare mirror to fall back to).
+	const mismatchPkg = "mismatch-git"
+	writeLocalPKGBUILD(t, cacheDir, mismatchPkg, `source=("git+https://example.com/repo.git")`)
+	mismatchDir := filepath.Join(cacheDir, mismatchPkg, "src", "repo")
+	initGitRepoAt(t, mismatchDir)
+	setRemoteOrigin(t, mismatchDir, "https://example.com/someone-else.git")
+	if got, err := ResolveBuiltSHA(mismatchPkg, GitSource{URL: repoURL, Ref: "HEAD"}); err == nil {
+		t.Errorf("expected an error for mismatched checkout origin, got SHA %q", got)
+	}
+}
+
+func TestCheck_SamePackageConcurrentInstallWins(t *testing.T) {
+	t.Run("no prior baseline", func(t *testing.T) {
+		setupTestEnv(t)
+		fetchPKGBUILDFunc = func(string) (string, error) {
+			return `source=("git+https://example.com/alpha.git")`, nil
+		}
+		// While Check is mid-flight (inside ls-remote), an install records
+		// the actually-built SHA 222... for the same package.
+		lsRemoteFunc = func(string, string) (string, error) {
+			concurrent := State{"alpha-git": {
+				RepoURL: "https://example.com/alpha.git", Ref: "HEAD", SHA: testSHA2,
+				UpdatedAt: time.Date(2026, 12, 24, 12, 0, 0, 0, time.UTC),
+			}}
+			if err := SaveState(concurrent); err != nil {
+				t.Errorf("concurrent SaveState: %v", err)
+			}
+			return testSHA1, nil
+		}
+
+		res := CheckWithOptions(map[string]string{"alpha-git": "1.0"}, CheckOptions{Parallelism: 1, PersistBaselines: true})
+		if len(res.Baselines) != 0 {
+			t.Errorf("Baselines = %v, want none claimed when a concurrent install already recorded the package", res.Baselines)
+		}
+		state, err := LoadState()
+		if err != nil {
+			t.Fatalf("LoadState: %v", err)
+		}
+		if state["alpha-git"].SHA != testSHA2 {
+			t.Errorf("alpha-git SHA = %q, want concurrent install SHA %q preserved over stale baseline %q", state["alpha-git"].SHA, testSHA2, testSHA1)
+		}
+	})
+
+	t.Run("prior baseline superseded", func(t *testing.T) {
+		setupTestEnv(t)
+		seeded := State{"alpha-git": {
+			RepoURL: "https://example.com/old.git", Ref: "HEAD", SHA: testSHA3,
+			UpdatedAt: time.Date(2026, 12, 24, 11, 0, 0, 0, time.UTC),
+		}}
+		if err := SaveState(seeded); err != nil {
+			t.Fatalf("SaveState seed: %v", err)
+		}
+		fetchPKGBUILDFunc = func(string) (string, error) {
+			return `source=("git+https://example.com/alpha.git")`, nil
+		}
+		// The recorded prevState (old.git/testSHA3) no longer matches the
+		// current state (alpha.git/testSHA2 written by an install) when the
+		// pending baseline (testSHA1) is persisted, so it must be dropped.
+		lsRemoteFunc = func(string, string) (string, error) {
+			concurrent := State{"alpha-git": {
+				RepoURL: "https://example.com/alpha.git", Ref: "HEAD", SHA: testSHA2,
+				UpdatedAt: time.Date(2026, 12, 24, 12, 0, 0, 0, time.UTC),
+			}}
+			if err := SaveState(concurrent); err != nil {
+				t.Errorf("concurrent SaveState: %v", err)
+			}
+			return testSHA1, nil
+		}
+
+		res := CheckWithOptions(map[string]string{"alpha-git": "1.0"}, CheckOptions{Parallelism: 1, PersistBaselines: true})
+		if len(res.Baselines) != 0 {
+			t.Errorf("Baselines = %v, want none claimed when the entry changed under us", res.Baselines)
+		}
+		state, err := LoadState()
+		if err != nil {
+			t.Fatalf("LoadState: %v", err)
+		}
+		if state["alpha-git"].SHA != testSHA2 {
+			t.Errorf("alpha-git SHA = %q, want concurrent install SHA %q preserved over stale baseline %q", state["alpha-git"].SHA, testSHA2, testSHA1)
+		}
+	})
+}
+
+func TestMutateState_LockTimeout(t *testing.T) {
+	_, _ = setupTestEnv(t)
+
+	original := LockTimeout
+	LockTimeout = 120 * time.Millisecond
+	t.Cleanup(func() { LockTimeout = original })
+
+	path, err := StatePath()
+	if err != nil {
+		t.Fatalf("StatePath: %v", err)
+	}
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatalf("MkdirAll: %v", err)
+	}
+	held, err := os.OpenFile(filepath.Join(dir, "devel.json.lock"), os.O_CREATE|os.O_RDWR, 0o644)
+	if err != nil {
+		t.Fatalf("open lock file: %v", err)
+	}
+	if err := syscall.Flock(int(held.Fd()), syscall.LOCK_EX); err != nil {
+		t.Fatalf("holding lock: %v", err)
+	}
+
+	start := time.Now()
+	err = mutateState(func(state State) (bool, error) {
+		state["x-git"] = RepoState{SHA: testSHA1}
+		return true, nil
+	})
+	elapsed := time.Since(start)
+	if err == nil {
+		t.Fatal("expected a lock timeout error while the state lock is held")
+	}
+	if !strings.Contains(err.Error(), "timed out") {
+		t.Errorf("error = %q, want a lock timeout error", err.Error())
+	}
+	if elapsed > 2*time.Second {
+		t.Errorf("mutateState blocked for %s; lock wait must be bounded by LockTimeout", elapsed)
+	}
+
+	_ = syscall.Flock(int(held.Fd()), syscall.LOCK_UN)
+	_ = held.Close()
+
+	// After release, mutation succeeds again.
+	if err := mutateState(func(state State) (bool, error) {
+		state["x-git"] = RepoState{RepoURL: "https://example.com/x.git", Ref: "HEAD", SHA: testSHA1}
+		return true, nil
+	}); err != nil {
+		t.Fatalf("mutateState after unlock: %v", err)
+	}
+}
+
+func TestRecordInstalledWithFallback(t *testing.T) {
+	_, cacheDir := setupTestEnv(t)
+	writeLocalPKGBUILD(t, cacheDir, "tool-git", `source=("git+https://example.com/tool.git#branch=main")`)
+
+	fetchCalled := false
 	fetchPKGBUILDFunc = func(string) (string, error) {
+		fetchCalled = true
 		return `source=("git+https://example.com/tool.git#branch=main")`, nil
 	}
 	lsRemoteCalled := false
@@ -809,6 +1136,9 @@ func TestRecordInstalledWithFallback(t *testing.T) {
 	resolveBuiltSHAFunc = func(string, GitSource) (string, error) { return testSHA2, nil }
 	if err := RecordInstalledWithFallback("tool-git", testSHA1); err != nil {
 		t.Fatalf("local resolution: %v", err)
+	}
+	if fetchCalled {
+		t.Fatal("RecordInstalledWithFallback fetched a PKGBUILD from the network")
 	}
 	state, err := LoadState()
 	if err != nil {
@@ -839,6 +1169,9 @@ func TestRecordInstalledWithFallback(t *testing.T) {
 	if err := RecordInstalledWithFallback("tool-git", ""); err == nil {
 		t.Fatal("expected an error when neither local nor fallback SHA is available")
 	}
+	if fetchCalled {
+		t.Fatal("RecordInstalledWithFallback fetched a PKGBUILD from the network")
+	}
 	if lsRemoteCalled {
 		t.Fatal("RecordInstalledWithFallback queried the remote after the build")
 	}
@@ -859,19 +1192,70 @@ func TestRecordInstalledWithFallback(t *testing.T) {
 	if resolveCalled {
 		t.Error("resolver must not run for non-devel packages")
 	}
+	if fetchCalled {
+		t.Fatal("RecordInstalledWithFallback fetched a PKGBUILD for a non-devel package")
+	}
+}
+
+func TestRecordInstalledWithFallback_NeverFetchesPKGBUILD(t *testing.T) {
+	_, cacheDir := setupTestEnv(t)
+
+	fetchCalled := false
+	fetchPKGBUILDFunc = func(string) (string, error) {
+		fetchCalled = true
+		return `source=("git+https://example.com/tool.git")`, nil
+	}
+	resolveBuiltSHAFunc = func(string, GitSource) (string, error) { return testSHA1, nil }
+
+	// No local PKGBUILD (neither cache clone nor baseline) and no fallback:
+	// recording must fail locally without any network fetch.
+	if err := RecordInstalledWithFallback("tool-git", ""); err == nil {
+		t.Fatal("expected an error when no local PKGBUILD exists")
+	}
+	if fetchCalled {
+		t.Fatal("RecordInstalledWithFallback invoked fetchPKGBUILDFunc; it must be local-only")
+	}
+
+	// A saved baseline counts as a local source and needs no fetch either.
+	baselinePath := filepath.Join(cacheDir, "pkgbuilds", "tool-git.PKGBUILD")
+	if err := os.MkdirAll(filepath.Dir(baselinePath), 0o755); err != nil {
+		t.Fatalf("MkdirAll baseline dir: %v", err)
+	}
+	if err := os.WriteFile(baselinePath, []byte(`source=("git+https://example.com/tool.git")`), 0o644); err != nil {
+		t.Fatalf("WriteFile baseline: %v", err)
+	}
+	if err := RecordInstalledWithFallback("tool-git", ""); err != nil {
+		t.Fatalf("RecordInstalledWithFallback from baseline: %v", err)
+	}
+	if fetchCalled {
+		t.Fatal("RecordInstalledWithFallback invoked fetchPKGBUILDFunc for the baseline path")
+	}
+	state, err := LoadState()
+	if err != nil {
+		t.Fatalf("LoadState: %v", err)
+	}
+	if state["tool-git"].SHA != testSHA1 {
+		t.Errorf("SHA = %q, want %q recorded from the baseline PKGBUILD", state["tool-git"].SHA, testSHA1)
+	}
 }
 
 func TestRecordInstalledWithFallback_CorruptStatePreserved(t *testing.T) {
-	setupTestEnv(t)
+	_, cacheDir := setupTestEnv(t)
+	writeLocalPKGBUILD(t, cacheDir, "tool-git", `source=("git+https://example.com/tool.git")`)
 	path := writeRawStateFile(t, "{corrupt")
 
+	fetchCalled := false
 	fetchPKGBUILDFunc = func(string) (string, error) {
+		fetchCalled = true
 		return `source=("git+https://example.com/tool.git")`, nil
 	}
 	resolveBuiltSHAFunc = func(string, GitSource) (string, error) { return testSHA1, nil }
 
 	if err := RecordInstalledWithFallback("tool-git", ""); err == nil {
 		t.Fatal("expected the corrupt-state load error to propagate")
+	}
+	if fetchCalled {
+		t.Fatal("RecordInstalledWithFallback fetched a PKGBUILD from the network")
 	}
 	data, err := os.ReadFile(path)
 	if err != nil {

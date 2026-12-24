@@ -167,6 +167,61 @@ func TestOutputLimited_AllowsOutputWithinLimitAndLayersEnv(t *testing.T) {
 	}
 }
 
+// A grandchild (sleep) inherits the stdout pipe, so killing only the direct
+// child (sh) would block in cmd.Run until sleep exits after 5s. The process
+// group kill must terminate the whole tree promptly after the deadline.
+func TestOutput_ProcessGroupKillOnTimeout(t *testing.T) {
+	if _, err := LookPath("sh"); err != nil {
+		t.Skip("sh not available")
+	}
+	const timeout = 100 * time.Millisecond
+
+	t.Run("OutputC kills background grandchild", func(t *testing.T) {
+		start := time.Now()
+		_, err := OutputC(timeout, "sh", "-c", "sleep 5 & wait")
+		elapsed := time.Since(start)
+		if err == nil {
+			t.Fatal("expected a timeout error")
+		}
+		if !strings.Contains(err.Error(), "timed out") {
+			t.Errorf("error = %q, want a timeout error", err.Error())
+		}
+		if elapsed > time.Second {
+			t.Errorf("took %s; process group was not killed promptly (deadline %s, grandchild sleep 5)", elapsed, timeout)
+		}
+	})
+
+	t.Run("OutputLimited kills background grandchild", func(t *testing.T) {
+		start := time.Now()
+		_, err := OutputLimited(timeout, 1024, nil, "sh", "-c", "sleep 5 & wait")
+		elapsed := time.Since(start)
+		if err == nil {
+			t.Fatal("expected a timeout error")
+		}
+		if !strings.Contains(err.Error(), "timed out") {
+			t.Errorf("error = %q, want a timeout error", err.Error())
+		}
+		if elapsed > time.Second {
+			t.Errorf("took %s; process group was not killed promptly (deadline %s, grandchild sleep 5)", elapsed, timeout)
+		}
+	})
+
+	t.Run("Output kills background grandchild", func(t *testing.T) {
+		start := time.Now()
+		_, err := Output(timeout, "sh", "-c", "sleep 5 & wait")
+		elapsed := time.Since(start)
+		if err == nil {
+			t.Fatal("expected a timeout error")
+		}
+		if !strings.Contains(err.Error(), "timed out") {
+			t.Errorf("error = %q, want a timeout error", err.Error())
+		}
+		if elapsed > time.Second {
+			t.Errorf("took %s; process group was not killed promptly (deadline %s, grandchild sleep 5)", elapsed, timeout)
+		}
+	})
+}
+
 func TestExists(t *testing.T) {
 	if !Exists("sh") {
 		t.Error("expected sh to exist on PATH")

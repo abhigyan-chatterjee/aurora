@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -651,6 +652,157 @@ func TestAdvanceLastSeen_CorruptStateRecovers(t *testing.T) {
 	got, hasState, err := ReadLastSeen()
 	if err != nil || !hasState || !got.Equal(want) {
 		t.Errorf("recovered state = %v (hasState %v, err %v), want %v", got, hasState, err, want)
+	}
+}
+
+func TestCheckUnread_PersistedFutureMarkerDoesNotSuppress(t *testing.T) {
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+
+	// Seed a bogus persisted marker far in the future (2036). WriteLastSeen
+	// writes verbatim, exactly like a skewed clock or a bad feed could.
+	future := time.Date(2036, time.January, 1, 0, 0, 0, 0, time.UTC)
+	if err := WriteLastSeen(future); err != nil {
+		t.Fatalf("WriteLastSeen(future): %v", err)
+	}
+
+	serveFeed(t, buildFeed(
+		feedEntry{
+			title:   "Recent 2026",
+			link:    "https://archlinux.org/news/recent/",
+			pubDate: testNow.Add(-time.Hour).Format(time.RFC1123Z),
+		},
+		feedEntry{
+			title:   "Too old for first-run window",
+			link:    "https://archlinux.org/news/old/",
+			pubDate: testNow.Add(-FirstRunWindow - time.Hour).Format(time.RFC1123Z),
+		},
+	))
+
+	unread, latest, err := CheckUnread(testNow)
+	if err != nil {
+		t.Fatalf("CheckUnread: %v", err)
+	}
+	// First-run filtering applies: the recent 2026 item shows, the old one
+	// (outside the 14-day window) does not, and the 2036 marker suppressed
+	// nothing.
+	assertTitles(t, unread, "Recent 2026")
+	if want := testNow.Add(-time.Hour); !latest.Equal(want) {
+		t.Errorf("latest = %v, want %v", latest, want)
+	}
+
+	// Advancing with the valid 2026 timestamp replaces the bogus marker.
+	if err := AdvanceLastSeen(latest, testNow); err != nil {
+		t.Fatalf("AdvanceLastSeen over future marker: %v", err)
+	}
+	got, hasState, err := ReadLastSeen()
+	if err != nil || !hasState {
+		t.Fatalf("ReadLastSeen = hasState %v, err %v", hasState, err)
+	}
+	if !got.Equal(testNow.Add(-time.Hour)) {
+		t.Errorf("state after advance = %v, want valid 2026 timestamp %v (2036 marker must be overwritten)", got, testNow.Add(-time.Hour))
+	}
+}
+
+func TestAdvanceLastSeen_ConcurrentMonotonic(t *testing.T) {
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+
+	// Seed an old marker.
+	if err := WriteLastSeen(testNow.Add(-72 * time.Hour)); err != nil {
+		t.Fatalf("WriteLastSeen seed: %v", err)
+	}
+
+	// Concurrent advances with out-of-order timestamps must serialize under
+	// the lock and converge on the maximum without regressing.
+	candidates := []time.Time{
+		testNow.Add(-48 * time.Hour),
+		testNow.Add(-time.Hour),
+		testNow.Add(-24 * time.Hour),
+		testNow.Add(-30 * time.Minute),
+		testNow.Add(-72 * time.Hour),
+		testNow.Add(-2 * time.Hour),
+	}
+	wantMax := testNow.Add(-30 * time.Minute)
+
+	var wg sync.WaitGroup
+	errs := make(chan error, len(candidates)*2)
+	for round := 0; round < 2; round++ {
+		for _, cand := range candidates {
+			wg.Add(1)
+			go func(ts time.Time) {
+				defer wg.Done()
+				if err := AdvanceLastSeen(ts, testNow); err != nil {
+					errs <- err
+				}
+			}(cand)
+		}
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		t.Errorf("concurrent AdvanceLastSeen: %v", err)
+	}
+
+	got, hasState, err := ReadLastSeen()
+	if err != nil || !hasState {
+		t.Fatalf("ReadLastSeen = hasState %v, err %v", hasState, err)
+	}
+	if !got.Equal(wantMax) {
+		t.Errorf("state after concurrent advances = %v, want monotonic maximum %v", got, wantMax)
+	}
+}
+
+func TestAdvanceLastSeen_LockTimeoutIsBounded(t *testing.T) {
+	stateDir := t.TempDir()
+	t.Setenv("XDG_STATE_HOME", stateDir)
+
+	original := LockTimeout
+	LockTimeout = 120 * time.Millisecond
+	t.Cleanup(func() { LockTimeout = original })
+
+	path, err := StatePath()
+	if err != nil {
+		t.Fatalf("StatePath: %v", err)
+	}
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatalf("MkdirAll: %v", err)
+	}
+	lockPath := filepath.Join(dir, "last_news_seen.lock")
+	held, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR, 0o644)
+	if err != nil {
+		t.Fatalf("open lock file: %v", err)
+	}
+	lockHeld := true
+	defer func() {
+		if lockHeld {
+			// Best-effort cleanup; the fd is closed below via held.Close.
+			_ = held.Close()
+		}
+	}()
+	// Hold the lock exclusively (blocking form is fine in the test holder).
+	if err := syscall.Flock(int(held.Fd()), syscall.LOCK_EX); err != nil {
+		t.Fatalf("holding lock: %v", err)
+	}
+
+	start := time.Now()
+	err = AdvanceLastSeen(testNow.Add(-time.Hour), testNow)
+	elapsed := time.Since(start)
+	if err == nil {
+		t.Fatal("expected a lock timeout error while the state lock is held")
+	}
+	if !strings.Contains(err.Error(), "timed out") {
+		t.Errorf("error = %q, want a lock timeout error", err.Error())
+	}
+	if elapsed > 2*time.Second {
+		t.Errorf("AdvanceLastSeen blocked for %s; lock wait must be bounded by LockTimeout", elapsed)
+	}
+
+	// Release and confirm advancement works again.
+	_ = syscall.Flock(int(held.Fd()), syscall.LOCK_UN)
+	lockHeld = false
+	_ = held.Close()
+	if err := AdvanceLastSeen(testNow.Add(-time.Hour), testNow); err != nil {
+		t.Fatalf("AdvanceLastSeen after unlock: %v", err)
 	}
 }
 

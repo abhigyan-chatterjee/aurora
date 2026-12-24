@@ -270,6 +270,32 @@ func CheckUpdates() (map[string][2]string, bool, error) {
 	return updates, true, nil
 }
 
+// InstalledBuildDate returns the "Build Date" value from `pacman -Qi pkg`,
+// or ("", nil) when the package is not installed. Callers (e.g. the install
+// path for -git packages) compare the date before and after a build to tell
+// whether makepkg actually installed/reinstalled anything, instead of
+// trusting that a zero exit from makepkg means the package landed. OutputC
+// forces the C locale so the "Build Date" label is stable.
+func InstalledBuildDate(pkg string) (string, error) {
+	out, err := run.OutputC(run.QueryTimeout, "pacman", "-Qi", pkg)
+	if err != nil {
+		if run.IsExitCode(err, 1) && strings.Contains(err.Error(), "was not found") {
+			return "", nil
+		}
+		return "", err
+	}
+	for _, line := range strings.Split(string(out), "\n") {
+		trimmed := strings.TrimSpace(line)
+		if !strings.HasPrefix(trimmed, "Build Date") {
+			continue
+		}
+		if _, value, ok := strings.Cut(trimmed, ":"); ok {
+			return strings.TrimSpace(value), nil
+		}
+	}
+	return "", nil
+}
+
 // RawPackageInfo returns pacman's full sync-database record for a package,
 // used by `inspect` to show build diagnostics.
 func RawPackageInfo(name string) (string, error) {

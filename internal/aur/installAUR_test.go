@@ -48,11 +48,27 @@ func TestIsValidPackageName(t *testing.T) {
 }
 
 func TestMakepkgArgs(t *testing.T) {
+	contains := func(args []string, want string) bool {
+		for _, a := range args {
+			if a == want {
+				return true
+			}
+		}
+		return false
+	}
+
 	if got, want := makepkgArgs(false), []string{"-si", "--needed", "--noconfirm"}; !reflect.DeepEqual(got, want) {
 		t.Errorf("makepkgArgs(false) = %v, want %v (default keeps --needed)", got, want)
 	}
-	if got, want := makepkgArgs(true), []string{"-si", "--noconfirm"}; !reflect.DeepEqual(got, want) {
-		t.Errorf("makepkgArgs(true) = %v, want %v (--needed omitted so unchanged pkgver still installs)", got, want)
+	forceArgs := makepkgArgs(true)
+	if want := []string{"-si", "--force", "--noconfirm"}; !reflect.DeepEqual(forceArgs, want) {
+		t.Errorf("makepkgArgs(true) = %v, want %v (--force forces rebuild/reinstall of same-pkgver archive)", forceArgs, want)
+	}
+	if !contains(forceArgs, "--force") {
+		t.Errorf("makepkgArgs(true) = %v, want --force present", forceArgs)
+	}
+	if contains(forceArgs, "--needed") {
+		t.Errorf("makepkgArgs(true) = %v, want --needed absent (it would skip the reinstall)", forceArgs)
 	}
 }
 

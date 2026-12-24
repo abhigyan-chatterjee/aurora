@@ -3,6 +3,7 @@ package aur
 import (
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"net/url"
 	"sync"
@@ -13,6 +14,10 @@ import (
 // aurRPCBaseURL is the AUR RPC v5 endpoint. It is a variable so tests can point
 // it at a local server.
 var aurRPCBaseURL = "https://aur.archlinux.org/rpc/v5"
+
+// maxRPCBytes bounds a single AUR RPC response body. It is a variable so tests
+// can shrink it.
+var maxRPCBytes int64 = 4 << 20 // 4 MiB
 
 // rpcPackage is the single shape of an AUR RPC package across info, search and
 // batch queries. There used to be three identical anonymous structs.
@@ -95,8 +100,16 @@ func getRPC(client *http.Client, endpoint string) (*rpcResponse, error) {
 		return nil, fmt.Errorf("received non-OK HTTP status: %s", resp.Status)
 	}
 
+	data, err := io.ReadAll(io.LimitReader(resp.Body, maxRPCBytes+1))
+	if err != nil {
+		return nil, fmt.Errorf("error reading AUR response: %w", err)
+	}
+	if int64(len(data)) > maxRPCBytes {
+		return nil, fmt.Errorf("AUR RPC response exceeded maximum size of %d bytes", maxRPCBytes)
+	}
+
 	var raw rpcResponse
-	if err := json.NewDecoder(resp.Body).Decode(&raw); err != nil {
+	if err := json.Unmarshal(data, &raw); err != nil {
 		return nil, fmt.Errorf("error decoding AUR response: %w", err)
 	}
 	return &raw, nil

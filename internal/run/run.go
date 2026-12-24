@@ -19,6 +19,7 @@ import (
 	"os/exec"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 )
 
@@ -56,6 +57,26 @@ func IsExitCode(err error, code int) bool {
 	return false
 }
 
+// configureProcessGroup puts cmd in its own process group so a timeout can
+// kill the whole group (cmd.Cancel kills -pid) instead of only the direct
+// child. Without this a grandchild such as `sleep` spawned by `sh -c` keeps
+// the stdout/stderr pipes open and cmd.Run blocks until it exits on its own,
+// long past the deadline. WaitDelay bounds the pipe-copy wait as a backstop.
+func configureProcessGroup(cmd *exec.Cmd) {
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	cmd.Cancel = func() error {
+		if cmd.Process != nil {
+			err := syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+			if errors.Is(err, syscall.ESRCH) {
+				return nil
+			}
+			return err
+		}
+		return nil
+	}
+	cmd.WaitDelay = 500 * time.Millisecond
+}
+
 // Output runs the command with a deadline and returns its stdout.
 //
 // A nonzero exit is returned as an error, except that callers should use
@@ -65,6 +86,7 @@ func Output(timeout time.Duration, name string, args ...string) ([]byte, error) 
 	defer cancel()
 
 	cmd := exec.CommandContext(ctx, name, args...)
+	configureProcessGroup(cmd)
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
@@ -92,6 +114,7 @@ func OutputC(timeout time.Duration, name string, args ...string) ([]byte, error)
 	defer cancel()
 
 	cmd := exec.CommandContext(ctx, name, args...)
+	configureProcessGroup(cmd)
 	cmd.Env = cleanedCEnv()
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
@@ -190,6 +213,7 @@ func OutputLimited(timeout time.Duration, maxBytes int64, extraEnv []string, nam
 	defer cancel()
 
 	cmd := exec.CommandContext(ctx, name, args...)
+	configureProcessGroup(cmd)
 	cmd.Env = layeredEnv(os.Environ(), extraEnv)
 
 	limit := maxBytes

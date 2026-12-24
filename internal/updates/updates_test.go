@@ -222,17 +222,23 @@ func TestCollectWithOptions_DevelDeduplicatesVercmp(t *testing.T) {
 	}
 }
 
-func TestCollectWithOptions_DevelWithoutAURMeta(t *testing.T) {
+func TestCollectWithOptions_DevelExcludesForeignOnlyGitPackage(t *testing.T) {
 	installTestHooks(t)
 	getForeignPackages = func() (map[string]string, error) {
 		return map[string]string{"foo-git": "1.0", "bar-git": "1.0"}, nil
 	}
-	// Only foo-git exists on the AUR RPC; bar-git is foreign-only.
+	// Only foo-git exists on the AUR RPC; bar-git is foreign-only (e.g. a
+	// local-file install). It must NOT be promoted to a KindAUR devel upgrade.
 	getAURInfoBatch = func(names []string) ([]resolve.AURResult, error) {
 		return []resolve.AURResult{{Name: "foo-git", Version: "1.0", Maintainer: "alice"}}, nil
 	}
 	isNewerVersion = func(current, candidate string) bool { return false }
+	var gotForeign map[string]string
 	checkDevel = func(foreign map[string]string, opts devel.CheckOptions) devel.CheckResult {
+		gotForeign = foreign
+		// Even if a devel check were to report the foreign-only package
+		// (as the old unfiltered call would have allowed), Collect must
+		// not surface it as KindAUR.
 		return devel.CheckResult{Upgrades: []devel.Upgrade{
 			{Name: "foo-git", CurrentSHA: "aaaaaaa1111111111111111111111111111111", CandidateSHA: "bbbbbbb2222222222222222222222222222222"},
 			{Name: "bar-git", CurrentSHA: "ccccccc3333333333333333333333333333333", CandidateSHA: "ddddddd4444444444444444444444444444444"},
@@ -240,26 +246,57 @@ func TestCollectWithOptions_DevelWithoutAURMeta(t *testing.T) {
 	}
 
 	report := CollectWithOptions(Options{Parallelism: 2, Devel: true})
-	if len(report.Entries) != 2 {
-		t.Fatalf("expected 2 entries, got %+v", report.Entries)
+	if len(report.Entries) != 1 {
+		t.Fatalf("expected 1 entry (foo-git only), got %+v", report.Entries)
 	}
-	byName := make(map[string]Entry, len(report.Entries))
-	for _, e := range report.Entries {
-		byName[e.Name] = e
+	if _, ok := gotForeign["bar-git"]; ok {
+		t.Errorf("checkDevel received foreign-only bar-git in %v, want only AUR-confirmed packages", gotForeign)
 	}
-	foo := byName["foo-git"]
+	if _, ok := gotForeign["foo-git"]; !ok {
+		t.Errorf("checkDevel did not receive AUR-confirmed foo-git: %v", gotForeign)
+	}
+	foo := report.Entries[0]
+	if foo.Name != "foo-git" || foo.Kind != KindAUR {
+		t.Fatalf("entry = %+v, want foo-git KindAUR", foo)
+	}
 	if !foo.HasAURMeta || !foo.IsDevelUpgrade || foo.DevelCandidateSHA != "bbbbbbb2222222222222222222222222222222" {
 		t.Errorf("foo-git entry = %+v, want HasAURMeta/IsDevelUpgrade true with candidate SHA", foo)
 	}
-	bar := byName["bar-git"]
-	if bar.HasAURMeta {
-		t.Errorf("bar-git HasAURMeta = true, want false (not returned by the AUR RPC)")
+	for _, e := range report.Entries {
+		if e.Name == "bar-git" {
+			t.Errorf("foreign-only bar-git became an entry: %+v", e)
+		}
 	}
-	if !bar.IsDevelUpgrade || bar.DevelCandidateSHA != "ddddddd4444444444444444444444444444444" {
-		t.Errorf("bar-git entry = %+v, want IsDevelUpgrade true with candidate SHA", bar)
+}
+
+func TestCollectWithOptions_DevelSkippedWhenAURCheckFailed(t *testing.T) {
+	installTestHooks(t)
+	called := false
+	getForeignPackages = func() (map[string]string, error) {
+		return map[string]string{"foo-git": "1.0"}, nil
 	}
-	if bar.Maintainer != "" || bar.OutOfDate {
-		t.Errorf("bar-git meta = maintainer %q outOfDate %v, want empty/false without AUR meta", bar.Maintainer, bar.OutOfDate)
+	getAURInfoBatch = func(names []string) ([]resolve.AURResult, error) {
+		return nil, errors.New("AUR RPC unavailable")
+	}
+	isNewerVersion = func(current, candidate string) bool { return false }
+	checkDevel = func(foreign map[string]string, opts devel.CheckOptions) devel.CheckResult {
+		called = true
+		return devel.CheckResult{Upgrades: []devel.Upgrade{
+			{Name: "foo-git", CurrentSHA: "aaaaaaa1111111111111111111111111111111", CandidateSHA: "bbbbbbb2222222222222222222222222222222"},
+		}}
+	}
+
+	report := CollectWithOptions(Options{Parallelism: 2, Devel: true})
+	if !report.AURCheckFailed {
+		t.Error("AURCheckFailed = false, want true when the AUR batch query fails")
+	}
+	if called {
+		t.Error("checkDevel called despite AURCheckFailed; unconfirmed foreign packages must not be promoted")
+	}
+	for _, e := range report.Entries {
+		if e.Name == "foo-git" && e.Kind == KindAUR {
+			t.Errorf("foo-git promoted to KindAUR despite failed AUR check: %+v", e)
+		}
 	}
 }
 

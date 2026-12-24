@@ -197,9 +197,13 @@ func ParsePKGBUILD(content string) PKGBUILDInfo {
 
 // stripLineComment removes a trailing # comment that is not inside a quoted
 // string. Following the POSIX/bash rule, an unquoted # only starts a comment
-// at the start of a word (beginning of line or after whitespace), so fragments
-// such as `#branch=main` in an unquoted git URL are preserved. A line that is
-// entirely a comment returns "".
+// at the start of a word: at the beginning of the line or right after a shell
+// word delimiter (whitespace, '(', ';', '&' or '|'). That last set matters for
+// arrays such as `source=(#git+https://old.example.com/repo.git`, where the
+// comment marker immediately follows '(' with no intervening space. Fragments
+// such as `#branch=main` in an unquoted git URL are preserved because the
+// character before '#' is a letter, not a delimiter. A line that is entirely
+// a comment returns "".
 func stripLineComment(line string) string {
 	var quote byte
 	for i := 0; i < len(line); i++ {
@@ -214,7 +218,11 @@ func stripLineComment(line string) string {
 		case '"', '\'':
 			quote = ch
 		case '#':
-			if i == 0 || line[i-1] == ' ' || line[i-1] == '\t' {
+			if i == 0 {
+				return line[:i]
+			}
+			switch line[i-1] {
+			case ' ', '\t', '(', ';', '&', '|':
 				return line[:i]
 			}
 		}

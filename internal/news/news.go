@@ -20,6 +20,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 )
 
@@ -44,6 +45,41 @@ var MaxFeedBytes int64 = 2 << 20 // 2 MiB
 // be (clock differences between the feed server and this machine) before it
 // is treated as unreasonable and ignored for last-seen advancement.
 const MaxFutureSkew = 24 * time.Hour
+
+// LockTimeout bounds how long withStateLock waits to acquire the state file
+// lock before giving up. It is a variable so tests can shrink it.
+var LockTimeout = 2 * time.Second
+
+// withStateLock runs fn while holding an exclusive advisory lock on
+// <dir>/last_news_seen.lock. The lock is taken non-blocking with a short
+// retry so a wedged or long-lived holder can never hang the caller
+// indefinitely: after LockTimeout it returns a timeout error instead.
+func withStateLock(dir string, fn func() error) error {
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return fmt.Errorf("could not create state directory %s: %w", dir, err)
+	}
+	lockPath := filepath.Join(dir, "last_news_seen.lock")
+	lockFile, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR, 0o644)
+	if err != nil {
+		return fmt.Errorf("could not open state lock file %s: %w", lockPath, err)
+	}
+	defer lockFile.Close()
+
+	deadline := time.Now().Add(LockTimeout)
+	for {
+		err := syscall.Flock(int(lockFile.Fd()), syscall.LOCK_EX|syscall.LOCK_NB)
+		if err == nil {
+			break
+		}
+		if !time.Now().Before(deadline) {
+			return fmt.Errorf("timed out after %s waiting for news state lock %s: %w", LockTimeout, lockPath, err)
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	defer func() { _ = syscall.Flock(int(lockFile.Fd()), syscall.LOCK_UN) }()
+
+	return fn()
+}
 
 var (
 	versionMu sync.RWMutex
@@ -260,10 +296,27 @@ func AdvanceLastSeen(t, now time.Time) error {
 		t = now
 	}
 
-	if existing, hasState, err := ReadLastSeen(); err == nil && hasState && !t.After(existing) {
-		return nil
+	path, err := StatePath()
+	if err != nil {
+		return err
 	}
-	return writeLastSeen(t)
+	// The read-compare-write runs under the state lock so concurrent
+	// `aurora update` processes cannot interleave and regress the marker.
+	return withStateLock(filepath.Dir(path), func() error {
+		existing, hasState, err := ReadLastSeen()
+		if err == nil && hasState {
+			// A persisted timestamp unreasonably far in the future (clock
+			// skew, a bogus feed, a manual edit) is invalid: the valid
+			// clamped t must be able to overwrite it, otherwise news
+			// stays suppressed forever.
+			if existing.After(now.UTC().Add(MaxFutureSkew)) {
+				// fall through and overwrite
+			} else if !t.After(existing) {
+				return nil
+			}
+		}
+		return writeLastSeen(t)
+	})
 }
 
 // WriteLastSeen records t (or now, if t is zero) as the last-seen time. It is
@@ -347,6 +400,9 @@ func FilterUnread(items []Item, lastSeen time.Time, hasState bool, now time.Time
 // first-run filtering so news still displays and a later successful
 // AdvanceLastSeen replaces the corrupt file.
 func CheckUnread(now time.Time) (unread []Item, latest time.Time, err error) {
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
 	items, err := Fetch()
 	if err != nil {
 		return nil, time.Time{}, err
@@ -362,6 +418,13 @@ func CheckUnread(now time.Time) (unread []Item, latest time.Time, err error) {
 	if readErr != nil {
 		// Corrupt/unreadable state (a missing file reports no error): fall
 		// back to first-run filtering rather than hiding all news.
+		lastSeen = time.Time{}
+		hasState = false
+	}
+	if hasState && lastSeen.After(now.UTC().Add(MaxFutureSkew)) {
+		// A persisted future marker (e.g. 2036) would suppress every real
+		// item forever. Treat it as skewed/invalid and fall back to
+		// first-run filtering so announcements are not hidden.
 		lastSeen = time.Time{}
 		hasState = false
 	}

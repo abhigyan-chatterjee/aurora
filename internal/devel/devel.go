@@ -40,6 +40,11 @@ type State map[string]RepoState
 type GitSource struct {
 	URL string
 	Ref string
+	// LocalName is the explicit `name::` rename prefix from the PKGBUILD
+	// source entry (e.g. "customdir" in `customdir::git+https://...`), i.e.
+	// the directory makepkg clones into. Empty when the entry had no rename,
+	// in which case the name is derived from the URL basename (sans .git).
+	LocalName string
 }
 
 // Upgrade describes an available upstream commit update for a -git package.
@@ -61,6 +66,10 @@ type CheckResult struct {
 // MaxLSRemoteBytes bounds `git ls-remote` stdout. It is a variable so tests
 // can shrink it.
 var MaxLSRemoteBytes int64 = 1 << 20 // 1 MiB
+
+// LockTimeout bounds how long mutateState waits to acquire the devel state
+// lock before giving up. It is a variable so tests can shrink it.
+var LockTimeout = 2 * time.Second
 
 // Package-level hooks for unit tests.
 var (
@@ -180,9 +189,11 @@ func SaveState(s State) error {
 // mutateState runs fn against the current devel state under an exclusive
 // cross-process file lock (syscall.Flock on devel.json.lock), reloading the
 // state inside the lock so concurrent updates to other packages are merged
-// rather than lost. If the reload fails (corrupt or unreadable devel.json)
-// the error is returned immediately and devel.json is left untouched. fn
-// reports whether it changed the state; the state is only saved when it did.
+// rather than lost. The lock is taken non-blocking with a short retry bounded
+// by LockTimeout, so a wedged holder cannot hang the caller indefinitely. If
+// the reload fails (corrupt or unreadable devel.json) the error is returned
+// immediately and devel.json is left untouched. fn reports whether it changed
+// the state; the state is only saved when it did.
 func mutateState(fn func(State) (bool, error)) error {
 	path, err := StatePath()
 	if err != nil {
@@ -199,8 +210,16 @@ func mutateState(fn func(State) (bool, error)) error {
 		return fmt.Errorf("could not open state lock file %s: %w", lockPath, err)
 	}
 	defer lockFile.Close()
-	if err := syscall.Flock(int(lockFile.Fd()), syscall.LOCK_EX); err != nil {
-		return fmt.Errorf("could not lock state file %s: %w", lockPath, err)
+	deadline := time.Now().Add(LockTimeout)
+	for {
+		err := syscall.Flock(int(lockFile.Fd()), syscall.LOCK_EX|syscall.LOCK_NB)
+		if err == nil {
+			break
+		}
+		if !time.Now().Before(deadline) {
+			return fmt.Errorf("timed out after %s waiting for state lock %s: %w", LockTimeout, lockPath, err)
+		}
+		time.Sleep(25 * time.Millisecond)
 	}
 	defer func() { _ = syscall.Flock(int(lockFile.Fd()), syscall.LOCK_UN) }()
 
@@ -314,10 +333,14 @@ func ExtractGitSources(pkgbuild string) []GitSource {
 			entry = expandVars(entry, vars)
 		}
 
-		// Strip optional Arch rename prefix (name::url) only when "::" appears before "://".
+		// Strip optional Arch rename prefix (name::url) only when "::" appears before "://",
+		// preserving it as LocalName: makepkg clones into a directory named
+		// after the rename, not after the URL basename.
+		localName := ""
 		if sep := strings.Index(entry, "::"); sep >= 0 {
 			scheme := strings.Index(entry, "://")
 			if scheme < 0 || sep < scheme {
+				localName = strings.TrimSpace(entry[:sep])
 				entry = entry[sep+2:]
 			}
 		}
@@ -346,7 +369,7 @@ func ExtractGitSources(pkgbuild string) []GitSource {
 			}
 		}
 
-		src := GitSource{URL: repoURL, Ref: ref}
+		src := GitSource{URL: repoURL, Ref: ref, LocalName: localName}
 		if err := ValidateGitSource(src); err != nil {
 			continue
 		}
@@ -419,6 +442,17 @@ func defaultLSRemote(repoURL, ref string) (string, error) {
 // LoadPKGBUILD loads a package's PKGBUILD from the local build cache, then the
 // saved baseline, and finally falls back to fetching it from the AUR.
 func LoadPKGBUILD(pkg string) (string, error) {
+	if content, err := loadLocalPKGBUILD(pkg); err == nil {
+		return content, nil
+	}
+	return fetchPKGBUILDFunc(pkg)
+}
+
+// loadLocalPKGBUILD loads a package's PKGBUILD from only local sources: the
+// build cache clone, then the saved baseline. It never touches the network.
+// RecordInstalledWithFallback uses it so recording what was just built can
+// never trigger an AUR fetch whose contents may have changed since the build.
+func loadLocalPKGBUILD(pkg string) (string, error) {
 	if cacheDir, err := aur.CacheDir(); err == nil {
 		path := filepath.Join(cacheDir, pkg, "PKGBUILD")
 		if data, err := os.ReadFile(path); err == nil {
@@ -428,7 +462,7 @@ func LoadPKGBUILD(pkg string) (string, error) {
 	if baseline, ok := aur.ReadBaseline(pkg); ok {
 		return baseline, nil
 	}
-	return fetchPKGBUILDFunc(pkg)
+	return "", fmt.Errorf("no local PKGBUILD found for %s (checked build cache and saved baseline)", pkg)
 }
 
 // ResolveBuiltSHA returns the exact upstream SHA that makepkg built for pkg,
@@ -448,157 +482,73 @@ func defaultResolveBuiltSHA(pkg string, src GitSource) (string, error) {
 	}
 	pkgDir := filepath.Join(cacheDir, pkg)
 
-	var candidates []string
-	seenCand := make(map[string]struct{})
-	addCand := func(dir string) {
-		if dir == "" {
-			return
-		}
-		if _, ok := seenCand[dir]; ok {
-			return
-		}
-		seenCand[dir] = struct{}{}
-		candidates = append(candidates, dir)
-	}
-
-	// Derived names first: explicit rename prefixes from the PKGBUILD (best
-	// effort; the scan below covers cases derivation cannot resolve), then
-	// the repo basename with and without a trailing .git.
-	for _, name := range builtSHACandidateNames(pkg, src) {
-		addCand(filepath.Join(pkgDir, name))
-		addCand(filepath.Join(pkgDir, "src", name))
-	}
-
-	// Fallback scan: every immediate subdirectory of the build dir and its
-	// src/ dir that is a git working tree or bare repo. This finds clones
-	// under an explicit `name::git+...` rename as well as plain basenames.
-	for _, base := range []string{pkgDir, filepath.Join(pkgDir, "src")} {
-		entries, err := os.ReadDir(base)
-		if err != nil {
-			continue
-		}
-		names := make([]string, 0, len(entries))
-		for _, e := range entries {
-			if e.IsDir() {
-				names = append(names, e.Name())
-			}
-		}
-		sort.Strings(names)
-		for _, name := range names {
-			addCand(filepath.Join(base, name))
-		}
-	}
-
-	var lastErr error
-	for _, dir := range candidates {
-		sha, err := builtSHAInDir(dir)
-		if err == nil {
-			return sha, nil
-		}
-		lastErr = err
-	}
-	if lastErr != nil {
-		return "", fmt.Errorf("%s: could not resolve built SHA from local clone: %w", pkg, lastErr)
-	}
-	return "", fmt.Errorf("%s: could not resolve built SHA from local clone", pkg)
-}
-
-// builtSHAInDir runs `git -C dir rev-parse HEAD` when dir looks like a git
-// repository (a .git entry in a working tree, or a HEAD file in a bare repo)
-// and returns the lowercase SHA it reports.
-func builtSHAInDir(dir string) (string, error) {
-	fi, err := os.Stat(dir)
+	cand, err := builtSHACandidate(pkg, src)
 	if err != nil {
-		return "", err
+		return "", fmt.Errorf("%s: %w", pkg, err)
 	}
-	if !fi.IsDir() {
-		return "", fmt.Errorf("%s is not a directory", dir)
+	mirrorDir := filepath.Join(pkgDir, cand)
+	checkoutDir := filepath.Join(pkgDir, "src", cand)
+
+	// Priority 1: the makepkg working checkout at <pkgDir>/src/<cand>. Its
+	// HEAD is the exact commit makepkg built (makepkg checks out the
+	// requested branch there), so it wins over the bare mirror. <pkgDir>
+	// itself is never inspected: its .git, when present, is the AUR
+	// packaging repository, not the upstream source.
+	sha, checkoutErr := builtSHAFromCheckout(checkoutDir, mirrorDir, src)
+	if checkoutErr == nil {
+		return sha, nil
 	}
-	if !isGitRepoDir(dir) {
-		return "", fmt.Errorf("%s is not a git repository", dir)
+
+	// Priority 2: the bare mirror at <pkgDir>/<cand> (a bare repo has a HEAD
+	// file at its top level). Resolve the specific requested ref there, not
+	// bare HEAD, so a #branch=... source reports that branch's commit.
+	sha, mirrorErr := builtSHAFromBareMirror(mirrorDir, src)
+	if mirrorErr == nil {
+		return sha, nil
 	}
-	out, err := run.OutputC(run.QueryTimeout, "git", "-C", dir, "rev-parse", "HEAD")
-	if err != nil {
-		return "", err
-	}
-	sha := strings.ToLower(strings.TrimSpace(string(out)))
-	if !isValidSHA(sha) {
-		return "", fmt.Errorf("git -C %s rev-parse HEAD returned invalid SHA %q", dir, sha)
-	}
-	return sha, nil
+
+	return "", fmt.Errorf("%s: could not resolve built SHA from local clone (working checkout: %v; bare mirror: %v)", pkg, checkoutErr, mirrorErr)
 }
 
-func isGitRepoDir(dir string) bool {
-	if _, err := os.Stat(filepath.Join(dir, ".git")); err == nil {
-		return true
+// builtSHACandidate determines the single directory name makepkg would have
+// used for src: the explicit LocalName rename when present, otherwise a
+// `name::git+...` rename for the same URL in the local PKGBUILD, otherwise the
+// URL path basename stripped of a trailing .git. It never scans directories.
+func builtSHACandidate(pkg string, src GitSource) (string, error) {
+	if name := strings.TrimSpace(src.LocalName); name != "" {
+		if err := validateBuiltCandidate(name); err != nil {
+			return "", err
+		}
+		return name, nil
 	}
-	if fi, err := os.Stat(filepath.Join(dir, "HEAD")); err == nil && !fi.IsDir() {
-		return true
+	if pkgbuild, err := loadLocalPKGBUILD(pkg); err == nil {
+		if name, ok := renameForURL(pkgbuild, src.URL); ok {
+			if err := validateBuiltCandidate(name); err != nil {
+				return "", err
+			}
+			return name, nil
+		}
 	}
-	return false
+	cand := deriveRepoDirName(src.URL)
+	if err := validateBuiltCandidate(cand); err != nil {
+		return "", fmt.Errorf("invalid built-SHA candidate derived from URL %q: %w", src.URL, err)
+	}
+	return cand, nil
 }
 
-// builtSHACandidateNames derives the directory names makepkg would have
-// cloned a git source into: explicit `name::git+...` rename prefixes found
-// in the package's PKGBUILD, then the repo basename with and without .git.
-func builtSHACandidateNames(pkg string, src GitSource) []string {
-	var out []string
-	seen := make(map[string]struct{})
-	add := func(name string) {
-		name = strings.TrimSpace(name)
-		if name == "" || strings.Contains(name, "/") || strings.Contains(name, `\`) {
-			return
-		}
-		if _, ok := seen[name]; ok {
-			return
-		}
-		seen[name] = struct{}{}
-		out = append(out, name)
+func validateBuiltCandidate(cand string) error {
+	if cand == "" || cand == "." || cand == ".." || cand == ".git" {
+		return fmt.Errorf("invalid git clone directory name %q", cand)
 	}
-
-	if pkgbuild, err := LoadPKGBUILD(pkg); err == nil {
-		info := aur.ParsePKGBUILD(pkgbuild)
-		vars := make(map[string]string, 3)
-		if info.PackageName != "" {
-			vars["pkgname"] = info.PackageName
-		}
-		if info.URL != "" {
-			vars["url"] = info.URL
-		}
-		if base := extractTopLevelScalar(pkgbuild, "_pkgname"); base != "" {
-			vars["_pkgname"] = base
-		}
-		for _, raw0 := range info.Sources {
-			raw := raw0
-			if len(vars) > 0 {
-				raw = expandVars(raw, vars)
-			}
-			sep := strings.Index(raw, "::")
-			if sep <= 0 {
-				continue
-			}
-			rest := raw[sep+2:]
-			lowerRest := strings.ToLower(rest)
-			gitIdx := strings.Index(lowerRest, "git+")
-			if gitIdx < 0 {
-				continue
-			}
-			rawURL := rest[gitIdx+4:]
-			repoURL, _, _ := strings.Cut(rawURL, "#")
-			repoURL = strings.TrimSpace(stripSigned(repoURL))
-			if src.URL == "" || repoURL == src.URL {
-				add(raw[:sep])
-			}
-		}
+	if strings.Contains(cand, "/") || strings.Contains(cand, `\`) {
+		return fmt.Errorf("invalid git clone directory name %q: must not contain a path separator", cand)
 	}
-
-	for _, name := range repoBaseNames(src.URL) {
-		add(name)
-	}
-	return out
+	return nil
 }
 
-func repoBaseNames(rawURL string) []string {
+// deriveRepoDirName returns the URL path basename with any trailing .git
+// stripped, e.g. https://example.com/owner/repo.git -> "repo".
+func deriveRepoDirName(rawURL string) string {
 	s := strings.TrimSpace(rawURL)
 	if idx := strings.IndexAny(s, "#?"); idx >= 0 {
 		s = s[:idx]
@@ -608,18 +558,211 @@ func repoBaseNames(rawURL string) []string {
 	if idx := strings.LastIndex(s, "/"); idx >= 0 {
 		base = s[idx+1:]
 	} else if idx := strings.LastIndex(s, ":"); idx >= 0 {
-		// scp-like syntax git@host:owner/repo.git (already handled above
-		// when a slash follows the colon, kept for completeness).
 		base = s[idx+1:]
 	}
-	if base == "" {
-		return nil
+	base = strings.TrimSpace(base)
+	if len(base) >= 4 && strings.EqualFold(base[len(base)-4:], ".git") {
+		base = base[:len(base)-4]
 	}
-	names := []string{base}
-	if trimmed := strings.TrimSuffix(base, ".git"); trimmed != base && trimmed != "" {
-		names = []string{trimmed, base}
+	return base
+}
+
+// renameForURL returns the explicit `name::` prefix of the PKGBUILD git
+// source whose repository URL matches targetURL (after variable expansion and
+// ?signed stripping), if any.
+func renameForURL(pkgbuild, targetURL string) (string, bool) {
+	info := aur.ParsePKGBUILD(pkgbuild)
+	vars := make(map[string]string, 3)
+	if info.PackageName != "" {
+		vars["pkgname"] = info.PackageName
 	}
-	return names
+	if info.URL != "" {
+		vars["url"] = info.URL
+	}
+	if base := extractTopLevelScalar(pkgbuild, "_pkgname"); base != "" {
+		vars["_pkgname"] = base
+	}
+	for _, raw0 := range info.Sources {
+		raw := raw0
+		if len(vars) > 0 {
+			raw = expandVars(raw, vars)
+		}
+		sep := strings.Index(raw, "::")
+		if sep <= 0 {
+			continue
+		}
+		if scheme := strings.Index(raw, "://"); scheme >= 0 && sep > scheme {
+			continue
+		}
+		rest := raw[sep+2:]
+		lowerRest := strings.ToLower(rest)
+		gitIdx := strings.Index(lowerRest, "git+")
+		if gitIdx < 0 {
+			continue
+		}
+		rawURL := rest[gitIdx+4:]
+		repoURL, _, _ := strings.Cut(rawURL, "#")
+		repoURL = strings.TrimSpace(stripSigned(repoURL))
+		if normalizeRemoteURL(repoURL) == normalizeRemoteURL(targetURL) {
+			return strings.TrimSpace(raw[:sep]), true
+		}
+	}
+	return "", false
+}
+
+// builtSHAFromCheckout resolves HEAD in the makepkg working checkout after
+// verifying it really is a checkout of src: it must have a .git entry and its
+// remote.origin.url must identify the requested repository (directly, or via
+// the local bare mirror makepkg clones from).
+func builtSHAFromCheckout(checkoutDir, mirrorDir string, src GitSource) (string, error) {
+	if _, err := os.Stat(filepath.Join(checkoutDir, ".git")); err != nil {
+		return "", fmt.Errorf("working checkout %s has no .git: %w", checkoutDir, err)
+	}
+	if !verifyCheckoutIdentity(checkoutDir, mirrorDir, src.URL) {
+		return "", fmt.Errorf("working checkout %s remote origin does not match %q", checkoutDir, src.URL)
+	}
+	out, err := run.OutputC(run.QueryTimeout, "git", "-C", checkoutDir, "rev-parse", "HEAD")
+	if err != nil {
+		return "", err
+	}
+	sha := firstFieldLower(string(out))
+	if !isValidSHA(sha) {
+		return "", fmt.Errorf("git -C %s rev-parse HEAD returned invalid SHA %q", checkoutDir, sha)
+	}
+	return sha, nil
+}
+
+// builtSHAFromBareMirror resolves the specific requested ref in the bare
+// mirror at mirrorDir after verifying the mirror exists (top-level HEAD file)
+// and its remote.origin.url matches src.URL.
+func builtSHAFromBareMirror(mirrorDir string, src GitSource) (string, error) {
+	headPath := filepath.Join(mirrorDir, "HEAD")
+	fi, err := os.Stat(headPath)
+	if err != nil {
+		return "", fmt.Errorf("bare mirror %s has no HEAD: %w", mirrorDir, err)
+	}
+	if fi.IsDir() {
+		return "", fmt.Errorf("bare mirror %s HEAD is a directory", mirrorDir)
+	}
+	origin, err := gitRemoteOrigin(mirrorDir)
+	if err != nil || normalizeRemoteURL(origin) != normalizeRemoteURL(src.URL) {
+		return "", fmt.Errorf("bare mirror %s remote origin %q does not match %q", mirrorDir, strings.TrimSpace(origin), src.URL)
+	}
+
+	ref := strings.TrimSpace(src.Ref)
+	if ref == "" {
+		ref = "HEAD"
+	}
+	refs := []string{ref}
+	if branch, ok := strings.CutPrefix(ref, "refs/heads/"); ok && branch != "" {
+		refs = append(refs, "refs/remotes/origin/"+branch)
+	}
+
+	var lastErr error
+	for _, r := range refs {
+		if strings.HasPrefix(r, "-") || hasSpaceOrControl(r) || strings.Contains(r, "..") {
+			lastErr = fmt.Errorf("invalid git ref %q", r)
+			continue
+		}
+		out, err := run.OutputC(run.QueryTimeout, "git", "-C", mirrorDir, "rev-parse", "--verify", r)
+		if err != nil {
+			lastErr = err
+			continue
+		}
+		sha := firstFieldLower(string(out))
+		if isValidSHA(sha) {
+			return sha, nil
+		}
+		lastErr = fmt.Errorf("git -C %s rev-parse --verify %s returned invalid SHA %q", mirrorDir, r, sha)
+	}
+	if lastErr != nil {
+		return "", fmt.Errorf("could not resolve ref %q in bare mirror %s: %w", ref, mirrorDir, lastErr)
+	}
+	return "", fmt.Errorf("could not resolve ref %q in bare mirror %s", ref, mirrorDir)
+}
+
+func gitRemoteOrigin(dir string) (string, error) {
+	out, err := run.OutputC(run.QueryTimeout, "git", "-C", dir, "config", "--get", "remote.origin.url")
+	if err != nil {
+		return "", err
+	}
+	return strings.TrimSpace(string(out)), nil
+}
+
+// verifyCheckoutIdentity reports whether checkoutDir's origin identifies
+// srcURL: either it matches srcURL directly, or it points at the local bare
+// mirror whose own origin matches srcURL (makepkg clones the working checkout
+// from the bare mirror, so the checkout's origin is the mirror path).
+func verifyCheckoutIdentity(checkoutDir, mirrorDir, srcURL string) bool {
+	origin, err := gitRemoteOrigin(checkoutDir)
+	if err != nil || strings.TrimSpace(origin) == "" {
+		return false
+	}
+	if normalizeRemoteURL(origin) == normalizeRemoteURL(srcURL) {
+		return true
+	}
+	if sameLocalPath(origin, mirrorDir, checkoutDir) {
+		mirrorOrigin, err := gitRemoteOrigin(mirrorDir)
+		if err == nil && normalizeRemoteURL(mirrorOrigin) == normalizeRemoteURL(srcURL) {
+			return true
+		}
+	}
+	return false
+}
+
+// normalizeRemoteURL canonicalizes a remote URL or path for equality checks:
+// surrounding whitespace and trailing slashes are dropped, as is a trailing
+// .git suffix, so https://example.com/repo.git and .../repo compare equal.
+func normalizeRemoteURL(s string) string {
+	s = strings.TrimSpace(s)
+	s = strings.TrimRight(s, "/")
+	if len(s) >= 4 && strings.EqualFold(s[len(s)-4:], ".git") {
+		s = s[:len(s)-4]
+	}
+	s = strings.TrimRight(s, "/")
+	return s
+}
+
+// sameLocalPath reports whether origin identifies the local directory
+// mirrorDir. Absolute paths, relative paths (resolved against checkoutDir,
+// as git does), and file:// URLs naming an absolute path are recognised;
+// network URLs are not local paths.
+func sameLocalPath(origin, mirrorDir, checkoutDir string) bool {
+	o := strings.TrimSpace(origin)
+	if strings.HasPrefix(o, "file://") {
+		o = strings.TrimPrefix(o, "file://")
+	}
+	if strings.Contains(o, "://") {
+		return false
+	}
+	if idx := strings.Index(o, ":"); idx > 0 && !filepath.IsAbs(o) {
+		// scp-like syntax (git@host:path) is a network remote, not a local
+		// path, even though it contains no "://".
+		if strings.Contains(o[:idx], "@") {
+			return false
+		}
+	}
+	candidate := o
+	if !filepath.IsAbs(candidate) {
+		candidate = filepath.Join(checkoutDir, candidate)
+	}
+	candidate = filepath.Clean(candidate)
+	if len(candidate) >= 4 && strings.EqualFold(candidate[len(candidate)-4:], ".git") {
+		candidate = candidate[:len(candidate)-4]
+	}
+	return candidate == filepath.Clean(mirrorDir)
+}
+
+func firstFieldLower(s string) string {
+	fields := strings.Fields(s)
+	if len(fields) == 0 {
+		return ""
+	}
+	return strings.ToLower(fields[0])
+}
+
+func equalRepoState(a, b RepoState) bool {
+	return a.RepoURL == b.RepoURL && a.Ref == b.Ref && strings.EqualFold(a.SHA, b.SHA) && a.UpdatedAt.Equal(b.UpdatedAt)
 }
 
 // Check inspects installed -git packages in foreign for new upstream commits.
@@ -657,16 +800,35 @@ func CheckWithOptions(foreign map[string]string, opts CheckOptions) CheckResult 
 	}
 	parallelism := opts.Parallelism
 
+	// Snapshot the initial state before any ls-remote runs. Each package's
+	// baseline decision below is made against this snapshot, and the persist
+	// step re-checks that nobody else changed the entry in the meantime (see
+	// mutateState below): a concurrent install that records a newer SHA for
+	// the same package while this check is in flight must win over a stale
+	// first-observation baseline computed from the old snapshot.
+	initialState := make(State, len(state))
+	for name, entry := range state {
+		initialState[name] = entry
+	}
+
 	type pkgOutcome struct {
-		upgrade  *Upgrade
-		baseline *RepoState
-		warning  error
+		upgrade   *Upgrade
+		baseline  *RepoState
+		prevState RepoState
+		hadPrev   bool
+		warning   error
 	}
 
 	outcomes := make([]pkgOutcome, len(gitPkgs))
 
 	_ = run.Parallel(len(gitPkgs), parallelism, func(i int) error {
 		pkg := gitPkgs[i]
+		// Capture this package's initial snapshot BEFORE ls-remote, so the
+		// upgrade/baseline decision and the later persist re-check both
+		// compare against the state as of the initial LoadState.
+		prevState, hadPrev := initialState[pkg]
+		outcomes[i].prevState = prevState
+		outcomes[i].hadPrev = hadPrev
 
 		pkgbuild, err := LoadPKGBUILD(pkg)
 		if err != nil {
@@ -686,7 +848,7 @@ func CheckWithOptions(foreign map[string]string, opts CheckOptions) CheckResult 
 			return nil
 		}
 
-		prev, hasPrev := state[pkg]
+		prev, hasPrev := prevState, hadPrev
 		if hasPrev && prev.SHA != "" && prev.RepoURL == src.URL && prev.Ref == src.Ref {
 			if !strings.EqualFold(remoteSHA, prev.SHA) {
 				outcomes[i].upgrade = &Upgrade{
@@ -709,7 +871,12 @@ func CheckWithOptions(foreign map[string]string, opts CheckOptions) CheckResult 
 		return nil
 	})
 
-	pendingBaselines := make(map[string]RepoState)
+	type pendingBaseline struct {
+		baseline  RepoState
+		prevState RepoState
+		hadPrev   bool
+	}
+	pendingBaselines := make(map[string]pendingBaseline)
 	for i, pkg := range gitPkgs {
 		out := outcomes[i]
 		if out.warning != nil {
@@ -719,7 +886,11 @@ func CheckWithOptions(foreign map[string]string, opts CheckOptions) CheckResult 
 			res.Upgrades = append(res.Upgrades, *out.upgrade)
 		}
 		if out.baseline != nil {
-			pendingBaselines[pkg] = *out.baseline
+			pendingBaselines[pkg] = pendingBaseline{
+				baseline:  *out.baseline,
+				prevState: out.prevState,
+				hadPrev:   out.hadPrev,
+			}
 		}
 	}
 
@@ -728,17 +899,29 @@ func CheckWithOptions(foreign map[string]string, opts CheckOptions) CheckResult 
 	})
 
 	if opts.PersistBaselines && !stateUnreadable && len(pendingBaselines) > 0 {
+		var recorded []string
 		err := mutateState(func(current State) (bool, error) {
 			changed := false
-			for pkg, baseline := range pendingBaselines {
-				if existing, ok := current[pkg]; ok &&
-					existing.RepoURL == baseline.RepoURL &&
-					existing.Ref == baseline.Ref &&
-					strings.EqualFold(existing.SHA, baseline.SHA) {
-					continue
+			for pkg, pend := range pendingBaselines {
+				// Same-package race guard: only write the pending baseline
+				// if the entry is still exactly what this check observed
+				// initially. If another process (e.g. an install recording
+				// the built SHA) updated it while ls-remote was running,
+				// preserve the newer entry and do not claim this package
+				// as a recorded baseline.
+				if !pend.hadPrev {
+					if _, exists := current[pkg]; exists {
+						continue
+					}
+				} else {
+					cur, exists := current[pkg]
+					if !exists || !equalRepoState(cur, pend.prevState) {
+						continue
+					}
 				}
-				current[pkg] = baseline
+				current[pkg] = pend.baseline
 				changed = true
+				recorded = append(recorded, pkg)
 			}
 			return changed, nil
 		})
@@ -747,9 +930,7 @@ func CheckWithOptions(foreign map[string]string, opts CheckOptions) CheckResult 
 			// claim any baseline was recorded.
 			res.Warnings = append(res.Warnings, fmt.Errorf("could not save devel state: %w", err))
 		} else {
-			for pkg := range pendingBaselines {
-				res.Baselines = append(res.Baselines, pkg)
-			}
+			res.Baselines = recorded
 			sort.Strings(res.Baselines)
 		}
 	}
@@ -768,16 +949,18 @@ func RecordInstalled(pkg string) error {
 // RecordInstalledWithFallback records the built SHA for pkg, preferring the
 // exact commit resolved from the local clone makepkg built and falling back
 // to fallbackSHA (the candidate observed before the build, e.g. during
-// `aurora update --devel`). It never queries the remote upstream after the
-// build: if neither source yields a valid SHA it returns an error without
-// touching devel.json. The write merges under the state lock and preserves
-// a corrupt existing state file (returning its load error instead).
+// `aurora update --devel`). It uses only a local PKGBUILD (build cache or
+// saved baseline) and never queries the remote upstream or fetches a fresh
+// PKGBUILD after the build: if neither source yields a valid SHA it returns
+// an error without touching devel.json. The write merges under the state lock
+// and preserves a corrupt existing state file (returning its load error
+// instead).
 func RecordInstalledWithFallback(pkg string, fallbackSHA string) error {
 	if !IsDevelPackage(pkg) {
 		return nil
 	}
 
-	pkgbuild, err := LoadPKGBUILD(pkg)
+	pkgbuild, err := loadLocalPKGBUILD(pkg)
 	if err != nil {
 		return fmt.Errorf("%s: failed to load PKGBUILD: %w", pkg, err)
 	}

@@ -44,18 +44,22 @@ type BuildOptions struct {
 	// switching from other distributions, and a raw diff is noise to them.
 	Diff bool
 
-	// ForceReinstall omits makepkg's --needed so a rebuild is installed even
-	// when pkgver is unchanged (e.g. a -git package whose upstream SHA moved
-	// but whose version string did not). Off by default.
+	// ForceReinstall passes makepkg --force (and omits --needed) so a rebuild
+	// is installed even when pkgver is unchanged (e.g. a -git package whose
+	// upstream SHA moved but whose version string did not), including when a
+	// persistent PKGDEST archive with the same pkgver already exists. Off by
+	// default.
 	ForceReinstall bool
 }
 
 // makepkgArgs returns the makepkg arguments for a build. With forceReinstall
 // false it passes --needed (skip already-current packages); with true it
-// omits --needed so the just-built package is always installed.
+// passes --force and omits --needed so the just-built package is always
+// rebuilt and installed even if a persistent PKGDEST archive with the same
+// pkgver already exists.
 func makepkgArgs(forceReinstall bool) []string {
 	if forceReinstall {
-		return []string{"-si", "--noconfirm"}
+		return []string{"-si", "--force", "--noconfirm"}
 	}
 	return []string{"-si", "--needed", "--noconfirm"}
 }

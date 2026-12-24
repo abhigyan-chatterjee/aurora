@@ -7,6 +7,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 )
 
 func TestGetAURInfoBatch_Empty(t *testing.T) {
@@ -106,5 +107,25 @@ func TestGetAURInfoBatch_PartialFailurePreservesChunks(t *testing.T) {
 	}
 	if len(results) != 150 {
 		t.Fatalf("expected 150 partial results from first chunk, got %d", len(results))
+	}
+}
+
+func TestGetRPC_OversizedResponseRejected(t *testing.T) {
+	original := maxRPCBytes
+	maxRPCBytes = 64
+	t.Cleanup(func() { maxRPCBytes = original })
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"resultcount":1,"results":[{"Name":"` + strings.Repeat("a", 500) + `"}]}`))
+	}))
+	defer srv.Close()
+
+	_, err := getRPC(&http.Client{Timeout: 5 * time.Second}, srv.URL)
+	if err == nil {
+		t.Fatal("expected an oversized AUR RPC response to be rejected")
+	}
+	if !strings.Contains(err.Error(), "exceeded maximum size") {
+		t.Errorf("error = %q, want it to mention the maximum size", err.Error())
 	}
 }

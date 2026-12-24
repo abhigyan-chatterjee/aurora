@@ -153,35 +153,56 @@ func CollectWithOptions(opts Options) Report {
 	aurEntries, foreign, aurResults, aurOK := collectAUR(&report, parallelism)
 	report.Entries = append(report.Entries, aurEntries...)
 
-	if opts.Devel && aurOK && len(foreign) > 0 {
-		develRes := checkDevel(foreign, devel.CheckOptions{Parallelism: parallelism, PersistBaselines: !opts.DryRun})
-		report.Warnings = append(report.Warnings, develRes.Warnings...)
-		report.DevelBaselines = develRes.Baselines
-
-		seen := make(map[string]struct{}, len(aurEntries))
-		for _, e := range aurEntries {
-			seen[e.Name] = struct{}{}
+	// Devel upgrades are only for confirmed AUR packages. Foreign packages
+	// are everything no sync database provides (AUR builds plus local-file
+	// installs and third-party builds), so handing the whole foreign map to
+	// the devel check would promote a foreign-only -git package that the AUR
+	// RPC never returned into a KindAUR upgrade. Filter down to packages the
+	// RPC confirmed, and skip the devel check entirely when the AUR query
+	// failed (an empty confirmed set then means "unknown", not "up to date").
+	if opts.Devel && aurOK && !report.AURCheckFailed && len(foreign) > 0 {
+		aurForeign := make(map[string]string)
+		for name, ver := range foreign {
+			if _, ok := aurResults[name]; ok {
+				aurForeign[name] = ver
+			}
 		}
-		for _, u := range develRes.Upgrades {
-			if _, dup := seen[u.Name]; dup {
-				continue
+		if len(aurForeign) > 0 {
+			develRes := checkDevel(aurForeign, devel.CheckOptions{Parallelism: parallelism, PersistBaselines: !opts.DryRun})
+			report.Warnings = append(report.Warnings, develRes.Warnings...)
+			report.DevelBaselines = develRes.Baselines
+
+			seen := make(map[string]struct{}, len(aurEntries))
+			for _, e := range aurEntries {
+				seen[e.Name] = struct{}{}
 			}
-			seen[u.Name] = struct{}{}
-			entry := Entry{
-				Name:              u.Name,
-				Current:           "git:" + devel.ShortSHA(u.CurrentSHA),
-				Candidate:         "git:" + devel.ShortSHA(u.CandidateSHA),
-				Kind:              KindAUR,
-				IsDevelUpgrade:    true,
-				DevelCandidateSHA: u.CandidateSHA,
+			for _, u := range develRes.Upgrades {
+				if _, ok := aurResults[u.Name]; !ok {
+					// Defensive: never promote an unconfirmed foreign
+					// package into KindAUR even if a devel check returns
+					// one for a package outside its filtered input.
+					continue
+				}
+				if _, dup := seen[u.Name]; dup {
+					continue
+				}
+				seen[u.Name] = struct{}{}
+				entry := Entry{
+					Name:              u.Name,
+					Current:           "git:" + devel.ShortSHA(u.CurrentSHA),
+					Candidate:         "git:" + devel.ShortSHA(u.CandidateSHA),
+					Kind:              KindAUR,
+					IsDevelUpgrade:    true,
+					DevelCandidateSHA: u.CandidateSHA,
+				}
+				if r, ok := aurResults[u.Name]; ok {
+					entry.HasAURMeta = true
+					entry.Maintainer = r.Maintainer
+					entry.OutOfDate = r.IsOutOfDate()
+					entry.OutOfDateSince = r.OutOfDate
+				}
+				report.Entries = append(report.Entries, entry)
 			}
-			if r, ok := aurResults[u.Name]; ok {
-				entry.HasAURMeta = true
-				entry.Maintainer = r.Maintainer
-				entry.OutOfDate = r.IsOutOfDate()
-				entry.OutOfDateSince = r.OutOfDate
-			}
-			report.Entries = append(report.Entries, entry)
 		}
 	}
 

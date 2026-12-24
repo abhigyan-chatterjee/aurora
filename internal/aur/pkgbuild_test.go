@@ -194,12 +194,38 @@ source=(git+https://example.com/repo.git#branch=main) # the source
 		"git+https://example.com/r.git#branch=main":       "git+https://example.com/r.git#branch=main",
 		"git+https://example.com/r.git#tag=v1.0 # pinned": "git+https://example.com/r.git#tag=v1.0 ",
 		"'quoted # not comment'":                          "'quoted # not comment'",
+		// A '#' immediately after a shell word delimiter starts a comment
+		// even with no intervening whitespace (e.g. `source=(#git+...`).
+		"source=(#git+https://old.example.com/repo.git": "source=(",
+		"depends=(glibc;#comment)":                      "depends=(glibc;",
+		"foo=bar&#comment":                              "foo=bar&",
+		"foo=bar|#comment":                              "foo=bar|",
+		"git+https://example.com/repo.git#branch=main":  "git+https://example.com/repo.git#branch=main",
+		"git+https://example.com/repo.git#tag=v1.0":     "git+https://example.com/repo.git#tag=v1.0",
 	}
 	for in, want := range cases {
 		if got := stripLineComment(in); got != want {
 			t.Errorf("stripLineComment(%q) = %q, want %q", in, got, want)
 		}
 	}
+}
+
+func TestParsePKGBUILD_CommentRightAfterParenStripped(t *testing.T) {
+	// The '#' sits immediately after '(' with no space: it must still start a
+	// comment, so the commented-out old URL is dropped entirely. The active
+	// URLs - including an unquoted fragment - survive.
+	info := ParsePKGBUILD(`pkgname=parencomment
+pkgver=1.0
+source=(#git+https://old.example.com/repo.git
+  git+https://example.com/repo.git#branch=main
+  "git+https://new.example.com/repo.git")
+depends=(glibc)
+`)
+	assertStrings(t, "Sources", info.Sources, []string{
+		"git+https://example.com/repo.git#branch=main",
+		"git+https://new.example.com/repo.git",
+	})
+	assertStrings(t, "Depends", info.Depends, []string{"glibc"})
 }
 
 func TestFetchPKGBUILD_OversizedRejected(t *testing.T) {
