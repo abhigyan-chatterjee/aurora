@@ -728,10 +728,7 @@ func normalizeRemoteURL(s string) string {
 // as git does), and file:// URLs naming an absolute path are recognised;
 // network URLs are not local paths.
 func sameLocalPath(origin, mirrorDir, checkoutDir string) bool {
-	o := strings.TrimSpace(origin)
-	if strings.HasPrefix(o, "file://") {
-		o = strings.TrimPrefix(o, "file://")
-	}
+	o := strings.TrimPrefix(strings.TrimSpace(origin), "file://")
 	if strings.Contains(o, "://") {
 		return false
 	}

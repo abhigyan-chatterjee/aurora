@@ -12,11 +12,6 @@ import (
 	"github.com/abhigyan-chatterjee/aurora/internal/ui"
 )
 
-func exitCodeErr(t *testing.T, code int) error {
-	t.Helper()
-	return exitCodeErrMsg(t, code, "command failed")
-}
-
 // exitCodeErrMsg returns a real typed exit-code error wrapped with msg,
 // mimicking run.OutputC embedding pacman's stderr in the error text.
 func exitCodeErrMsg(t *testing.T, code int, msg string) error {

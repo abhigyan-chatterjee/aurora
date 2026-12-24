@@ -365,7 +365,7 @@ func selfUpdate(cmd *cobra.Command, args []string) error {
 			}
 			if pkgName, owned := pacmanOwnerFn(exePath); owned {
 				upgradeCmd := fmt.Sprintf("sudo pacman -U https://github.com/abhigyan-chatterjee/aurora/releases/latest/download/aurora-%s.pkg.tar.zst", pacmanArch(currentArch))
-				return fmt.Errorf("%s is managed by pacman package %q.\nUpgrade it with pacman instead:\n  %s\nUse --force to overwrite it anyway.", exePath, pkgName, upgradeCmd)
+				return fmt.Errorf("%s is managed by pacman package %q;\nupgrade it with pacman instead:\n  %s\n(use --force to overwrite it anyway)", exePath, pkgName, upgradeCmd)
 			}
 		}
 	}
