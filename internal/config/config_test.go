@@ -22,6 +22,12 @@ func TestLoad_MissingFileIsNotAnError(t *testing.T) {
 	if !cfg.AURDeps {
 		t.Errorf("expected AUR dependency ordering on by default")
 	}
+	if !cfg.CheckNews {
+		t.Errorf("expected check_news true by default")
+	}
+	if cfg.Devel {
+		t.Errorf("expected devel false by default")
+	}
 }
 
 func TestLoad_FullFile(t *testing.T) {
@@ -41,6 +47,8 @@ cache_dir = "/tmp/aurora-cache"
 default_source = "official"
 pkgbuild_diff = true
 aur_deps = false
+check_news = false
+devel = true
 `
 	if err := os.WriteFile(filepath.Join(dir, "aurora", "config.toml"), []byte(body), 0644); err != nil {
 		t.Fatal(err)
@@ -55,6 +63,12 @@ aur_deps = false
 	}
 	if cfg.AURDeps {
 		t.Errorf("expected aur_deps false, got true")
+	}
+	if cfg.CheckNews {
+		t.Errorf("expected check_news false, got true")
+	}
+	if !cfg.Devel {
+		t.Errorf("expected devel true, got false")
 	}
 	if cfg.Parallelism != 4 {
 		t.Errorf("expected parallelism 4, got %d", cfg.Parallelism)
@@ -91,6 +105,8 @@ func TestLoad_RejectsBadValues(t *testing.T) {
 		"out of range":   "parallelism = 500\n",
 		"missing value":  "quiet\n",
 		"bad prefer_bin": "prefer_bin = \"maybe\"\n",
+		"bad check_news": "check_news = maybe\n",
+		"bad devel":      "devel = maybe\n",
 	}
 
 	for name, body := range cases {

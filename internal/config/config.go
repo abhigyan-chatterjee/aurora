@@ -39,6 +39,10 @@ type Config struct {
 	// PreferBin controls whether Aurora suggests a matching -bin package for
 	// AUR source packages. Allowed: "prompt" (default), "always", "never".
 	PreferBin string
+	// CheckNews controls whether `aurora update` checks Arch Linux news.
+	CheckNews bool
+	// Devel controls whether Aurora checks upstream git commits for -git packages.
+	Devel bool
 }
 
 // Default returns the configuration used when no file exists.
@@ -54,6 +58,8 @@ func Default() Config {
 		PKGBUILDDiff:      false,
 		AURDeps:           true,
 		PreferBin:         "prompt",
+		CheckNews:         true,
+		Devel:             false,
 	}
 }
 
@@ -150,6 +156,10 @@ func (c *Config) set(key, rawValue string) error {
 		return setBool(&c.PKGBUILDDiff, key, rawValue)
 	case "aur_deps":
 		return setBool(&c.AURDeps, key, rawValue)
+	case "check_news":
+		return setBool(&c.CheckNews, key, rawValue)
+	case "devel":
+		return setBool(&c.Devel, key, rawValue)
 	case "prefer_bin":
 		c.PreferBin = strings.ToLower(unquote(rawValue))
 		return nil

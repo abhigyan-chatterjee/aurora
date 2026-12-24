@@ -11,9 +11,21 @@ import (
 	"sort"
 
 	"github.com/abhigyan-chatterjee/aurora/internal/aur"
+	"github.com/abhigyan-chatterjee/aurora/internal/devel"
 	"github.com/abhigyan-chatterjee/aurora/internal/pacman"
 	"github.com/abhigyan-chatterjee/aurora/internal/resolve"
 	"github.com/abhigyan-chatterjee/aurora/internal/run"
+)
+
+// Injectable hooks so unit tests can exercise collection without real
+// pacman, vercmp, or network access.
+var (
+	getForeignPackages = pacman.GetForeignPackages
+	getAURInfoBatch    = aur.GetAURInfoBatch
+	isNewerVersion     = pacman.IsNewerVersion
+	checkDevel         = devel.Check
+	checkUpdates       = pacman.CheckUpdates
+	repoMap            = pacman.RepoMap
 )
 
 // Kind describes where an upgrade would come from.
@@ -51,6 +63,11 @@ type Entry struct {
 	Kind      Kind   `json:"-"`
 	// OutOfDate marks an AUR package its maintainer flagged as stale.
 	OutOfDate bool `json:"out_of_date,omitempty"`
+	// Maintainer is the AUR maintainer, or empty when unknown/orphaned.
+	Maintainer string `json:"maintainer,omitempty"`
+	// OutOfDateSince is the Unix timestamp when the package was flagged
+	// out-of-date on the AUR, or 0 when current.
+	OutOfDateSince int64 `json:"out_of_date_since,omitempty"`
 }
 
 // SourceLabel is the label shown in listings.
@@ -75,7 +92,16 @@ type Report struct {
 	// AUR list means "unknown" rather than "up to date".
 	AURCheckFailed bool
 
+	// DevelBaselines lists -git packages baselined on a first --devel run.
+	DevelBaselines []string
+
 	Warnings []error
+}
+
+// Options controls a collection run.
+type Options struct {
+	Parallelism int
+	Devel       bool
 }
 
 // AUR returns only the AUR entries, in build order-friendly alphabetical form.
@@ -101,12 +127,50 @@ func (r Report) filter(kind Kind) []Entry {
 // reported in Warnings plus the matching flag, because a partial answer is
 // still useful and the caller decides how loud to be.
 func Collect(parallelism int) Report {
+	return CollectWithOptions(Options{Parallelism: parallelism, Devel: false})
+}
+
+// CollectWithOptions checks both sources, optionally including upstream git
+// commits for installed -git AUR packages.
+func CollectWithOptions(opts Options) Report {
 	var report Report
+	parallelism := opts.Parallelism
 	if parallelism < 1 {
 		parallelism = 1
 	}
 
-	report.Entries = append(report.Entries, collectAUR(&report, parallelism)...)
+	aurEntries, foreign, aurResults, aurOK := collectAUR(&report, parallelism)
+	report.Entries = append(report.Entries, aurEntries...)
+
+	if opts.Devel && aurOK && len(foreign) > 0 {
+		develRes := checkDevel(foreign, parallelism)
+		report.Warnings = append(report.Warnings, develRes.Warnings...)
+		report.DevelBaselines = develRes.Baselines
+
+		seen := make(map[string]struct{}, len(aurEntries))
+		for _, e := range aurEntries {
+			seen[e.Name] = struct{}{}
+		}
+		for _, u := range develRes.Upgrades {
+			if _, dup := seen[u.Name]; dup {
+				continue
+			}
+			seen[u.Name] = struct{}{}
+			entry := Entry{
+				Name:      u.Name,
+				Current:   "git:" + devel.ShortSHA(u.CurrentSHA),
+				Candidate: "git:" + devel.ShortSHA(u.CandidateSHA),
+				Kind:      KindAUR,
+			}
+			if r, ok := aurResults[u.Name]; ok {
+				entry.Maintainer = r.Maintainer
+				entry.OutOfDate = r.IsOutOfDate()
+				entry.OutOfDateSince = r.OutOfDate
+			}
+			report.Entries = append(report.Entries, entry)
+		}
+	}
+
 	report.Entries = append(report.Entries, collectRepositories(&report)...)
 
 	sort.SliceStable(report.Entries, func(i, j int) bool {
@@ -119,15 +183,15 @@ func Collect(parallelism int) Report {
 	return report
 }
 
-func collectAUR(report *Report, parallelism int) []Entry {
-	foreign, err := pacman.GetForeignPackages()
+func collectAUR(report *Report, parallelism int) ([]Entry, map[string]string, map[string]resolve.AURResult, bool) {
+	foreign, err := getForeignPackages()
 	if err != nil {
 		report.AURCheckFailed = true
 		report.Warnings = append(report.Warnings, err)
-		return nil
+		return nil, nil, nil, false
 	}
 	if len(foreign) == 0 {
-		return nil
+		return nil, foreign, nil, true
 	}
 
 	names := make([]string, 0, len(foreign))
@@ -136,20 +200,24 @@ func collectAUR(report *Report, parallelism int) []Entry {
 	}
 	sort.Strings(names)
 
-	results, err := aur.GetAURInfoBatch(names)
+	results, err := getAURInfoBatch(names)
 	if err != nil {
 		report.AURCheckFailed = true
 		report.Warnings = append(report.Warnings, err)
 	}
+	aurResults := make(map[string]resolve.AURResult, len(results))
+	for _, r := range results {
+		aurResults[r.Name] = r
+	}
 	if len(results) == 0 {
-		return nil
+		return nil, foreign, aurResults, true
 	}
 
 	// One vercmp per package, bounded. A goroutine per package spawned a
 	// process per package, which is a fork storm on a large foreign set.
 	newer := make([]bool, len(results))
 	_ = run.Parallel(len(results), parallelism, func(i int) error {
-		newer[i] = pacman.IsNewerVersion(foreign[results[i].Name], results[i].Version)
+		newer[i] = isNewerVersion(foreign[results[i].Name], results[i].Version)
 		return nil
 	})
 
@@ -159,18 +227,20 @@ func collectAUR(report *Report, parallelism int) []Entry {
 			continue
 		}
 		out = append(out, Entry{
-			Name:      r.Name,
-			Current:   foreign[r.Name],
-			Candidate: r.Version,
-			Kind:      KindAUR,
-			OutOfDate: r.IsOutOfDate(),
+			Name:           r.Name,
+			Current:        foreign[r.Name],
+			Candidate:      r.Version,
+			Kind:           KindAUR,
+			OutOfDate:      r.IsOutOfDate(),
+			Maintainer:     r.Maintainer,
+			OutOfDateSince: r.OutOfDate,
 		})
 	}
-	return out
+	return out, foreign, aurResults, true
 }
 
 func collectRepositories(report *Report) []Entry {
-	available, hasCheckupdates, err := pacman.CheckUpdates()
+	available, hasCheckupdates, err := checkUpdates()
 	if err != nil {
 		report.Warnings = append(report.Warnings, err)
 	}
@@ -182,14 +252,14 @@ func collectRepositories(report *Report) []Entry {
 	// Attribution comes from one `pacman -Sl` call rather than a probe per
 	// package, and it names third-party repositories instead of calling
 	// everything outside the AUR "official".
-	repoMap, err := pacman.RepoMap()
+	repos, err := repoMap()
 	if err != nil {
 		report.Warnings = append(report.Warnings, err)
 	}
 
 	out := make([]Entry, 0, len(available))
 	for name, pair := range available {
-		repo := repoMap[name]
+		repo := repos[name]
 		kind := KindOfficial
 		if repo != "" && !pacman.IsOfficialRepo(repo) {
 			kind = KindThirdParty
