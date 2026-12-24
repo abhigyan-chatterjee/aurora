@@ -1,4 +1,4 @@
-# Aurora v0.7 🎉
+# Aurora
 
 **Aurora** is a package workflow assistant for Arch-based Linux that combines the raw AUR power of **Paru** with the memorable simplicity of **apt**. It prioritizes official Arch repositories over the AUR, explains every operation in plain English, and keeps your system safe and clean.
 
@@ -15,60 +15,6 @@ v0.7 adds proactive Arch maintenance checks, richer package health context, and 
 - **`.pacnew` / `.pacsave` detection** — `aurora doctor` checks for leftover `.pacnew` and `.pacsave` config files (via `pacdiff -o` when available, otherwise scanning `/etc`) and reports `ok` or `warn` with a `pacdiff` hint.
 - **`aurora why` and `aurora owns`** — explains why a package is installed (`pacman -Qi`, plus reverse dependency chains via `pactree -r`) and reports which package owns one or more files or commands (`pacman -Qo`). Both support `--json`.
 - **Opt-in `-git` (`--devel`) tracking** — `aurora outdated --devel` and `aurora update --devel` (or `devel = true` in config) check upstream commits for `-git` AUR packages.
-
----
-
-## What's New in v0.6
-
-v0.6 asks one question the AUR never does: someone already built this for you, do you want the compiled copy or the recipe?
-
-### ⚡ Binary or source, asked once
-
-- **`-bin` detection on install** — when `aurora install` resolves a package to the AUR, it checks whether `<package>-bin` exists and, if it does, explains the trade in plain English: the binary installs in seconds with no toolchain, the source package compiles locally and can take much longer. You pick one.
-- **Numbered choice** — `[1] <package>-bin (binary, recommended)`, `[2] <package> (source)`, default 1. Enter with no input takes the binary; a non-interactive stdin takes the binary with a warning instead of hanging.
-- **Batch installs stay readable** — when several packages in one command have a `-bin` variant, each prompt is numbered (`[2/3]`) and the selection is echoed before the plan is built.
-- **`prefer_bin` config key** — `prompt` (default), `always`, or `never`. `always` selects the binary without asking and prints that it did so; `never` skips the AUR lookup entirely. `--yes` selects the binary too.
-
-### 🎯 Scope guards
-
-- A package already named `*-bin` is never checked for a `-bin` variant of itself.
-- A package you explicitly listed in the same command is never offered a replacement.
-- Official repository packages are never checked; the lookup queries the AUR RPC only, so a package that exists solely in an official repo is not treated as a `-bin` candidate.
-- **Fail-open** — if the AUR RPC times out (2.5s) or returns malformed data, install continues with the package you asked for. A failed convenience check never blocks an install.
-
----
-
-## What's New in v0.5
-
-v0.5 fixes a PKGBUILD parser that reported the wrong dependencies, makes the CLI scriptable, and adds the diagnostics a beginner actually needs.
-
-### 🐛 Correctness
-
-- **PKGBUILD parsing rewritten** — `depends`, `makedepends`, `checkdepends` and `optdepends` are read by key rather than by substring search. The old parser reported a package's *build* dependencies as its runtime dependencies; `aurora inspect paru` claimed `cargo` was required at runtime and dropped `git`, `pacman` and `libalpm`. Split packages (`pkgname=(...)`), `depends+=(...)` appends, commented-out assignments and function bodies are handled correctly.
-- **`--from official` means Arch** — a package provided by chaotic-aur or another third-party repo is no longer accepted as "official", and listings name the real repository instead of calling everything outside the AUR official.
-- **`--inspect` cannot be bypassed** — the PKGBUILD is reviewed from the clone that is about to be built, and a failed fetch aborts that package instead of falling through to `makepkg`.
-- **Arch-aware self-update** — the binary is selected for the machine's architecture and must match a SHA256 digest; the published `.sha256` file is used when GitHub omits the digest field. Releases now ship linux/amd64 and linux/arm64.
-- **Real exit codes** — every command returns non-zero on failure, `search` returns non-zero when nothing matched, and `outdated` returns 1 when updates exist.
-
-### ⚙️ Scriptable
-
-- **`--json`** on `search`, `info`, `list`, `inspect`, `outdated` and `doctor`.
-- **`aurora outdated`** — read-only update check, no sudo, exits 1 when work is pending.
-- **`--quiet`** — suppresses informational output; warnings and errors still reach stderr.
-
-### 🗣️ Beginner-first
-
-- **`aurora doctor`** — checks pacman, vercmp, git, makepkg, fakeroot, sudo, checkupdates, database freshness, AUR reachability, cache writability, orphans and config validity. Exits 1 when something required is missing.
-- **AUR dependency ordering** — `install` and `update` resolve `depends`/`makedepends`/`checkdepends` and build dependencies first. Virtual provides that pacman handles itself are left to pacman.
-- **PKGBUILD diff on rebuild (`--diff`)** — opt-in, off by default. Beginners get a clean update; auditors can see exactly what changed since the last build.
-- **Shell completion** — `aurora completion bash|zsh|fish|powershell` is enabled, and package arguments complete from installed packages.
-
-### 🛡️ Reliability
-
-- Every subprocess that can block has a deadline; a pacman call waiting on a database lock can no longer hang the tool. The two interactive calls (sudo asking for a password, `go install` compiling) are unbounded on purpose.
-- Version checks run through a bounded worker pool instead of one goroutine (and one `vercmp` process) per package.
-- `--needed` is passed to pacman, so re-running an install is a no-op instead of a reinstall.
-- Errors are printed exactly once, to stderr.
 
 ---
 
@@ -256,36 +202,9 @@ aurora remove neovim
 
 ---
 
-## Roadmap
-
-- **v0.6 — AUR Binary Awareness** (this release)
-  - `-bin` detection on `install`: explains binary vs source and asks which one you want
-  - Numbered batch prompts, `prefer_bin = prompt|always|never`, `--yes` selects the binary
-  - Scope guards for `-bin` names, explicitly requested packages and official repo packages
-  - Fail-open on AUR RPC errors and a 2.5s timeout on the lookup
-- **v0.5 — Correctness, Scriptability & Diagnostics** (complete)
-  - PKGBUILD parser rewritten: dependencies, split packages, appends, comments, function bodies
-  - `--json`, `--quiet`, config file, `aurora outdated`, `aurora doctor`, shell completion
-  - AUR dependency ordering, opt-in PKGBUILD diff, architecture-aware self-update
-  - Subprocess deadlines, bounded workers, honest exit codes, third-party repository attribution
-- **v0.4 — Self-Update & Safe Upgrade Ordering** (complete)
-  - Self-updater with SHA256 verification and `go install` fallback
-  - `pacman -Syu` before AUR rebuilds
-  - Chunked AUR RPC queries, non-root AUR build guard, `RunE` error propagation
-  - Arch Linux CI and semantic release pipeline
-- **v0.3 — Paru Power + Apt Simplicity** (complete)
-  - Teaching mode, concurrent lookups, multi-argument batch operations
-  - Source intelligence (`--from`, `inspect`, pre-build review)
-  - Lifecycle commands (`autoremove`, `list`, `clean`)
-- **Future Explorations**
-  - Optional mirror freshness check
-  - Cached package metadata to cut repeated AUR round-trips
-
----
-
 ## Contributing
 
-We value clarity and transparency. If you have an idea, open an issue first — we prioritize changes that keep Aurora transparent and predictable.
+We value clarity and transparency. If you have an idea, open an issue first, we prioritize changes that keep Aurora transparent and predictable.
 
 Every change is expected to keep `gofmt`, `go vet`, `staticcheck` and `go test -race ./...` clean; CI enforces all four, plus `govulncheck`.
 
