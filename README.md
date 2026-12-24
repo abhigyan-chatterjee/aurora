@@ -2,6 +2,8 @@
 
 **Aurora** is a package workflow assistant for Arch-based Linux that combines the raw AUR power of **Paru** with the memorable simplicity of **apt**. It prioritizes official Arch repositories over the AUR, explains every operation in plain English, and keeps your system safe and clean.
 
+![Aurora demo](demo/aurora.gif)
+
 ---
 
 ## What's New in v0.7
