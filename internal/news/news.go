@@ -5,7 +5,7 @@
 // state error is returned to the caller to ignore, so a news outage can
 // never break an update. CheckUnread never writes the state file; advancing
 // last-seen is the caller's job (after a successful system update) via
-// WriteLastSeen, so news still unread is not silently marked seen when an
+// AdvanceLastSeen, so news still unread is not silently marked seen when an
 // update fails or is declined.
 package news
 
@@ -35,6 +35,15 @@ var HTTPTimeout = 2500 * time.Millisecond
 // never recorded a last-seen time. Without it, a first run would report
 // years of historical announcements.
 const FirstRunWindow = 14 * 24 * time.Hour
+
+// MaxFeedBytes bounds the news feed response body. It is a variable so tests
+// can shrink it.
+var MaxFeedBytes int64 = 2 << 20 // 2 MiB
+
+// MaxFutureSkew is how far in the future a news item's publication time may
+// be (clock differences between the feed server and this machine) before it
+// is treated as unreasonable and ignored for last-seen advancement.
+const MaxFutureSkew = 24 * time.Hour
 
 var (
 	versionMu sync.RWMutex
@@ -87,9 +96,12 @@ func Fetch() ([]Item, error) {
 		return nil, fmt.Errorf("error fetching news feed: received non-OK HTTP status: %s", resp.Status)
 	}
 
-	data, err := io.ReadAll(resp.Body)
+	data, err := io.ReadAll(io.LimitReader(resp.Body, MaxFeedBytes+1))
 	if err != nil {
 		return nil, fmt.Errorf("error reading news feed: %w", err)
+	}
+	if int64(len(data)) > MaxFeedBytes {
+		return nil, fmt.Errorf("news feed exceeded maximum size of %d bytes", MaxFeedBytes)
 	}
 	return ParseFeed(data)
 }
@@ -226,16 +238,51 @@ func ReadLastSeen() (time.Time, bool, error) {
 	return t.UTC(), true, nil
 }
 
-// WriteLastSeen records t (or now, if t is zero) as the last-seen time. The
-// write goes through a temporary file in the same directory and a rename,
-// so a reader never observes a partially written timestamp.
+// AdvanceLastSeen advances the last-seen marker to t, but only monotonically
+// and only for sane timestamps:
+//
+//   - a zero t (empty feed) never advances the marker;
+//   - a t unreasonably far in the future relative to now is clamped to now,
+//     so a bogus future-dated feed cannot hide future news;
+//   - a t that is not after the recorded last-seen time never regresses it.
+//
+// A corrupt existing state file does not block advancement: it is replaced,
+// so the next successful upgrade recovers. A zero now means time.Now().UTC().
+func AdvanceLastSeen(t, now time.Time) error {
+	if t.IsZero() {
+		return nil
+	}
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+	now = now.UTC()
+	if t.After(now.Add(MaxFutureSkew)) {
+		t = now
+	}
+
+	if existing, hasState, err := ReadLastSeen(); err == nil && hasState && !t.After(existing) {
+		return nil
+	}
+	return writeLastSeen(t)
+}
+
+// WriteLastSeen records t (or now, if t is zero) as the last-seen time. It is
+// the explicit-write primitive retained for backwards compatibility; callers
+// advancing the marker after an update should prefer AdvanceLastSeen, which
+// never regresses and ignores empty/future-dated feeds. The write goes
+// through a temporary file in the same directory and a rename, so a reader
+// never observes a partially written timestamp.
 func WriteLastSeen(t time.Time) error {
+	if t.IsZero() {
+		t = time.Now()
+	}
+	return writeLastSeen(t)
+}
+
+func writeLastSeen(t time.Time) error {
 	path, err := StatePath()
 	if err != nil {
 		return err
-	}
-	if t.IsZero() {
-		t = time.Now()
 	}
 
 	dir := filepath.Dir(path)
@@ -293,23 +340,30 @@ func FilterUnread(items []Item, lastSeen time.Time, hasState bool, now time.Time
 }
 
 // CheckUnread fetches the feed and reports what is unread as of now, plus
-// the newest publication time across the whole feed (zero if the feed is
-// empty). It never writes the state file: the caller records progress with
-// WriteLastSeen only once the news has been acted on.
+// the newest sane publication time across the feed (zero if the feed has no
+// items within MaxFutureSkew of now). It never writes the state file: the
+// caller records progress with AdvanceLastSeen only once the news has been
+// acted on. A corrupt state file does not abort the check: it falls back to
+// first-run filtering so news still displays and a later successful
+// AdvanceLastSeen replaces the corrupt file.
 func CheckUnread(now time.Time) (unread []Item, latest time.Time, err error) {
 	items, err := Fetch()
 	if err != nil {
 		return nil, time.Time{}, err
 	}
+	futureLimit := now.UTC().Add(MaxFutureSkew)
 	for _, item := range items {
-		if item.PubDate.After(latest) {
+		if !item.PubDate.After(futureLimit) && item.PubDate.After(latest) {
 			latest = item.PubDate
 		}
 	}
 
-	lastSeen, hasState, err := ReadLastSeen()
-	if err != nil {
-		return nil, time.Time{}, err
+	lastSeen, hasState, readErr := ReadLastSeen()
+	if readErr != nil {
+		// Corrupt/unreadable state (a missing file reports no error): fall
+		// back to first-run filtering rather than hiding all news.
+		lastSeen = time.Time{}
+		hasState = false
 	}
 	return FilterUnread(items, lastSeen, hasState, now), latest, nil
 }

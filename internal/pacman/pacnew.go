@@ -25,16 +25,19 @@ var (
 func FindPacnewFiles() ([]string, error) {
 	if pacdiffExists() {
 		out, err := runPacdiff()
-		if err != nil {
-			return nil, err
+		if err == nil {
+			return ParsePacdiffOutput(string(out)), nil
 		}
-		return ParsePacdiffOutput(string(out)), nil
+		// A failing pacdiff must not hide .pacnew files: fall back to
+		// walking the config tree directly.
 	}
 	return WalkPacnewDir(etcRoot)
 }
 
 // ParsePacdiffOutput parses line-delimited output from `pacdiff -o`, returning
-// sorted, deduplicated, cleaned paths.
+// sorted, deduplicated, cleaned absolute paths. Only .pacnew and .pacsave
+// files are kept; other extensions pacdiff can emit (e.g. .pacorig) are
+// rejected.
 func ParsePacdiffOutput(out string) []string {
 	seen := make(map[string]struct{})
 	var files []string
@@ -45,6 +48,16 @@ func ParsePacdiffOutput(out string) []string {
 			continue
 		}
 		cleaned := filepath.Clean(line)
+		if !strings.HasSuffix(cleaned, ".pacnew") && !strings.HasSuffix(cleaned, ".pacsave") {
+			continue
+		}
+		if !filepath.IsAbs(cleaned) {
+			abs, err := filepath.Abs(cleaned)
+			if err != nil {
+				continue
+			}
+			cleaned = abs
+		}
 		if _, exists := seen[cleaned]; exists {
 			continue
 		}
@@ -68,7 +81,8 @@ func WalkPacnewDir(root string) ([]string, error) {
 			if path == root {
 				return err
 			}
-			if os.IsPermission(err) || errors.Is(err, fs.ErrPermission) {
+			if os.IsPermission(err) || errors.Is(err, fs.ErrPermission) ||
+				os.IsNotExist(err) || errors.Is(err, fs.ErrNotExist) {
 				if d != nil && d.IsDir() {
 					return filepath.SkipDir
 				}
@@ -79,6 +93,15 @@ func WalkPacnewDir(root string) ([]string, error) {
 
 		if d.IsDir() {
 			return nil
+		}
+
+		if d.Type()&fs.ModeSymlink != 0 {
+			fi, err := os.Stat(path)
+			if err != nil || fi.IsDir() {
+				// Broken symlink (target vanished) or a symlink to a
+				// directory: never collected as a .pacnew file.
+				return nil
+			}
 		}
 
 		name := d.Name()

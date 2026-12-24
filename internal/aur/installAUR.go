@@ -43,6 +43,21 @@ type BuildOptions struct {
 	// last built successfully. Off by default: Aurora's audience is people
 	// switching from other distributions, and a raw diff is noise to them.
 	Diff bool
+
+	// ForceReinstall omits makepkg's --needed so a rebuild is installed even
+	// when pkgver is unchanged (e.g. a -git package whose upstream SHA moved
+	// but whose version string did not). Off by default.
+	ForceReinstall bool
+}
+
+// makepkgArgs returns the makepkg arguments for a build. With forceReinstall
+// false it passes --needed (skip already-current packages); with true it
+// omits --needed so the just-built package is always installed.
+func makepkgArgs(forceReinstall bool) []string {
+	if forceReinstall {
+		return []string{"-si", "--noconfirm"}
+	}
+	return []string{"-si", "--needed", "--noconfirm"}
 }
 
 // InstallAUR clones an AUR package, optionally reviews or diffs it, and builds
@@ -99,7 +114,7 @@ func InstallAUR(packageName string, opts BuildOptions) error {
 	}
 
 	ui.Out("Building package...\n")
-	if err := run.InteractiveDir(run.BuildTimeout, pkgDir, "makepkg", "-si", "--needed", "--noconfirm"); err != nil {
+	if err := run.InteractiveDir(run.BuildTimeout, pkgDir, "makepkg", makepkgArgs(opts.ForceReinstall)...); err != nil {
 		return fmt.Errorf("makepkg failed: %w", err)
 	}
 

@@ -441,6 +441,219 @@ func TestReadLastSeen_RFC3339Nano(t *testing.T) {
 	}
 }
 
+// writeCorruptStateAtPath replaces the state file with unparsable content,
+// returning its path.
+func writeCorruptStateAtPath(t *testing.T) string {
+	t.Helper()
+	path, err := StatePath()
+	if err != nil {
+		t.Fatalf("StatePath: %v", err)
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		t.Fatalf("MkdirAll: %v", err)
+	}
+	if err := os.WriteFile(path, []byte("not-a-timestamp"), 0o644); err != nil {
+		t.Fatalf("WriteFile corrupt state: %v", err)
+	}
+	return path
+}
+
+func TestFetch_OversizedFeedRejected(t *testing.T) {
+	original := MaxFeedBytes
+	MaxFeedBytes = 64
+	t.Cleanup(func() { MaxFeedBytes = original })
+
+	serveFeed(t, buildFeed(feedEntry{
+		title:   strings.Repeat("x", 200),
+		link:    "https://archlinux.org/news/big/",
+		pubDate: testNow.Add(-time.Hour).Format(time.RFC1123Z),
+	}))
+
+	if _, err := Fetch(); err == nil {
+		t.Fatal("expected an oversized feed to be rejected")
+	} else if !strings.Contains(err.Error(), "news feed exceeded maximum size") {
+		t.Errorf("error = %q, want it to mention the maximum size", err.Error())
+	}
+}
+
+func TestCheckUnread_CorruptStateRecovers(t *testing.T) {
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	writeCorruptStateAtPath(t)
+
+	// ReadLastSeen itself still reports the corruption for callers to inspect.
+	if _, _, err := ReadLastSeen(); err == nil {
+		t.Fatal("expected ReadLastSeen to report corrupt state")
+	}
+
+	serveFeed(t, buildFeed(
+		feedEntry{
+			title:   "Recent",
+			link:    "https://archlinux.org/news/recent/",
+			pubDate: testNow.Add(-24 * time.Hour).Format(time.RFC1123Z),
+		},
+		feedEntry{
+			title:   "Too old",
+			link:    "https://archlinux.org/news/old/",
+			pubDate: testNow.Add(-FirstRunWindow - time.Hour).Format(time.RFC1123Z),
+		},
+	))
+
+	unread, latest, err := CheckUnread(testNow)
+	if err != nil {
+		t.Fatalf("corrupt state must not abort the news check: %v", err)
+	}
+	assertTitles(t, unread, "Recent")
+	if want := testNow.Add(-24 * time.Hour); !latest.Equal(want) {
+		t.Errorf("latest = %v, want %v", latest, want)
+	}
+}
+
+func TestCheckUnread_FutureItemNotLatest(t *testing.T) {
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+
+	serveFeed(t, buildFeed(
+		feedEntry{
+			title:   "Far future",
+			link:    "https://archlinux.org/news/future/",
+			pubDate: testNow.Add(30 * 24 * time.Hour).Format(time.RFC1123Z),
+		},
+		feedEntry{
+			title:   "Recent",
+			link:    "https://archlinux.org/news/recent/",
+			pubDate: testNow.Add(-time.Hour).Format(time.RFC1123Z),
+		},
+	))
+
+	_, latest, err := CheckUnread(testNow)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if want := testNow.Add(-time.Hour); !latest.Equal(want) {
+		t.Errorf("latest = %v, want %v (far-future item must be ignored)", latest, want)
+	}
+}
+
+func TestCheckUnread_OnlyFutureItemsLatestZero(t *testing.T) {
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+
+	serveFeed(t, buildFeed(feedEntry{
+		title:   "Far future",
+		link:    "https://archlinux.org/news/future/",
+		pubDate: testNow.Add(30 * 24 * time.Hour).Format(time.RFC1123Z),
+	}))
+
+	_, latest, err := CheckUnread(testNow)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if !latest.IsZero() {
+		t.Errorf("latest = %v, want zero when no sane item exists", latest)
+	}
+}
+
+func TestAdvanceLastSeen_EmptyFeedDoesNotAdvance(t *testing.T) {
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+
+	if err := AdvanceLastSeen(time.Time{}, testNow); err != nil {
+		t.Fatalf("AdvanceLastSeen(zero): %v", err)
+	}
+	path, err := StatePath()
+	if err != nil {
+		t.Fatalf("StatePath: %v", err)
+	}
+	if _, err := os.Stat(path); !os.IsNotExist(err) {
+		t.Errorf("empty feed must not create %s (stat err = %v)", path, err)
+	}
+
+	// With existing state, a zero advance leaves it untouched.
+	existing := testNow.Add(-48 * time.Hour)
+	if err := WriteLastSeen(existing); err != nil {
+		t.Fatalf("WriteLastSeen: %v", err)
+	}
+	if err := AdvanceLastSeen(time.Time{}, testNow); err != nil {
+		t.Fatalf("AdvanceLastSeen(zero) with state: %v", err)
+	}
+	got, hasState, err := ReadLastSeen()
+	if err != nil || !hasState || !got.Equal(existing) {
+		t.Errorf("state = %v (hasState %v, err %v), want unchanged %v", got, hasState, err, existing)
+	}
+}
+
+func TestAdvanceLastSeen_OlderDoesNotRegress(t *testing.T) {
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+
+	existing := testNow.Add(-time.Hour)
+	if err := WriteLastSeen(existing); err != nil {
+		t.Fatalf("WriteLastSeen: %v", err)
+	}
+	if err := AdvanceLastSeen(testNow.Add(-48*time.Hour), testNow); err != nil {
+		t.Fatalf("AdvanceLastSeen(older): %v", err)
+	}
+	got, hasState, err := ReadLastSeen()
+	if err != nil || !hasState || !got.Equal(existing) {
+		t.Errorf("state = %v (hasState %v, err %v), want non-regressed %v", got, hasState, err, existing)
+	}
+
+	// Equal timestamps also do not rewrite.
+	if err := AdvanceLastSeen(existing, testNow); err != nil {
+		t.Fatalf("AdvanceLastSeen(equal): %v", err)
+	}
+	got, _, _ = ReadLastSeen()
+	if !got.Equal(existing) {
+		t.Errorf("state after equal advance = %v, want %v", got, existing)
+	}
+
+	// A genuinely newer timestamp does advance.
+	newer := testNow.Add(-30 * time.Minute)
+	if err := AdvanceLastSeen(newer, testNow); err != nil {
+		t.Fatalf("AdvanceLastSeen(newer): %v", err)
+	}
+	got, _, _ = ReadLastSeen()
+	if !got.Equal(newer) {
+		t.Errorf("state after newer advance = %v, want %v", got, newer)
+	}
+}
+
+func TestAdvanceLastSeen_FutureTimestampClampedToNow(t *testing.T) {
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+
+	if err := AdvanceLastSeen(testNow.Add(30*24*time.Hour), testNow); err != nil {
+		t.Fatalf("AdvanceLastSeen(future): %v", err)
+	}
+	got, hasState, err := ReadLastSeen()
+	if err != nil || !hasState {
+		t.Fatalf("ReadLastSeen = hasState %v, err %v", hasState, err)
+	}
+	if !got.Equal(testNow) {
+		t.Errorf("clamped state = %v, want now %v (future marker must not suppress future news)", got, testNow)
+	}
+
+	// Within the allowed skew, the timestamp is stored as-is.
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	withinSkew := testNow.Add(12 * time.Hour)
+	if err := AdvanceLastSeen(withinSkew, testNow); err != nil {
+		t.Fatalf("AdvanceLastSeen(within skew): %v", err)
+	}
+	got, _, _ = ReadLastSeen()
+	if !got.Equal(withinSkew) {
+		t.Errorf("state within skew = %v, want %v", got, withinSkew)
+	}
+}
+
+func TestAdvanceLastSeen_CorruptStateRecovers(t *testing.T) {
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	writeCorruptStateAtPath(t)
+
+	want := testNow.Add(-time.Hour)
+	if err := AdvanceLastSeen(want, testNow); err != nil {
+		t.Fatalf("AdvanceLastSeen over corrupt state: %v", err)
+	}
+	got, hasState, err := ReadLastSeen()
+	if err != nil || !hasState || !got.Equal(want) {
+		t.Errorf("recovered state = %v (hasState %v, err %v), want %v", got, hasState, err, want)
+	}
+}
+
 func TestStatePath_XDGAndFallback(t *testing.T) {
 	t.Run("XDG_STATE_HOME set", func(t *testing.T) {
 		dir := t.TempDir()

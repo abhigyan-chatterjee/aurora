@@ -23,7 +23,7 @@ var (
 	getForeignPackages = pacman.GetForeignPackages
 	getAURInfoBatch    = aur.GetAURInfoBatch
 	isNewerVersion     = pacman.IsNewerVersion
-	checkDevel         = devel.Check
+	checkDevel         = devel.CheckWithOptions
 	checkUpdates       = pacman.CheckUpdates
 	repoMap            = pacman.RepoMap
 )
@@ -61,6 +61,15 @@ type Entry struct {
 	Candidate string `json:"new_version"`
 	Repo      string `json:"repo,omitempty"`
 	Kind      Kind   `json:"-"`
+	// HasAURMeta is true only when the AUR RPC returned a result for this
+	// package (a vercmp upgrade, or a -git upgrade found on the AUR).
+	HasAURMeta bool `json:"-"`
+	// IsDevelUpgrade marks an upgrade detected from an upstream git SHA
+	// change rather than a version-string change.
+	IsDevelUpgrade bool `json:"-"`
+	// DevelCandidateSHA is the pre-build upstream SHA observed for a devel
+	// upgrade, for recording after a successful build.
+	DevelCandidateSHA string `json:"-"`
 	// OutOfDate marks an AUR package its maintainer flagged as stale.
 	OutOfDate bool `json:"out_of_date,omitempty"`
 	// Maintainer is the AUR maintainer, or empty when unknown/orphaned.
@@ -102,6 +111,8 @@ type Report struct {
 type Options struct {
 	Parallelism int
 	Devel       bool
+	// DryRun suppresses persisting first-time devel baselines.
+	DryRun bool
 }
 
 // AUR returns only the AUR entries, in build order-friendly alphabetical form.
@@ -143,7 +154,7 @@ func CollectWithOptions(opts Options) Report {
 	report.Entries = append(report.Entries, aurEntries...)
 
 	if opts.Devel && aurOK && len(foreign) > 0 {
-		develRes := checkDevel(foreign, parallelism)
+		develRes := checkDevel(foreign, devel.CheckOptions{Parallelism: parallelism, PersistBaselines: !opts.DryRun})
 		report.Warnings = append(report.Warnings, develRes.Warnings...)
 		report.DevelBaselines = develRes.Baselines
 
@@ -157,12 +168,15 @@ func CollectWithOptions(opts Options) Report {
 			}
 			seen[u.Name] = struct{}{}
 			entry := Entry{
-				Name:      u.Name,
-				Current:   "git:" + devel.ShortSHA(u.CurrentSHA),
-				Candidate: "git:" + devel.ShortSHA(u.CandidateSHA),
-				Kind:      KindAUR,
+				Name:              u.Name,
+				Current:           "git:" + devel.ShortSHA(u.CurrentSHA),
+				Candidate:         "git:" + devel.ShortSHA(u.CandidateSHA),
+				Kind:              KindAUR,
+				IsDevelUpgrade:    true,
+				DevelCandidateSHA: u.CandidateSHA,
 			}
 			if r, ok := aurResults[u.Name]; ok {
+				entry.HasAURMeta = true
 				entry.Maintainer = r.Maintainer
 				entry.OutOfDate = r.IsOutOfDate()
 				entry.OutOfDateSince = r.OutOfDate
@@ -231,6 +245,7 @@ func collectAUR(report *Report, parallelism int) ([]Entry, map[string]string, ma
 			Current:        foreign[r.Name],
 			Candidate:      r.Version,
 			Kind:           KindAUR,
+			HasAURMeta:     true,
 			OutOfDate:      r.IsOutOfDate(),
 			Maintainer:     r.Maintainer,
 			OutOfDateSince: r.OutOfDate,

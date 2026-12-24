@@ -1,6 +1,7 @@
 package run
 
 import (
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -125,6 +126,44 @@ func TestParallel_ZeroAndNegative(t *testing.T) {
 	}
 	if err := Parallel(2, 0, func(int) error { return nil }); err != nil {
 		t.Errorf("unexpected error for zero workers: %v", err)
+	}
+}
+
+func TestOutputC_EnforcesCLocale(t *testing.T) {
+	t.Setenv("LC_ALL", "fr_FR.UTF-8")
+	t.Setenv("LANG", "fr_FR.UTF-8")
+	t.Setenv("LANGUAGE", "fr_FR")
+	out, err := OutputC(5*time.Second, "sh", "-c", `printf '%s|%s|%s' "$LC_ALL" "$LANG" "$LANGUAGE"`)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if got := string(out); got != "C|C|" {
+		t.Errorf("OutputC env = %q, want %q (LC_ALL=C, LANG=C, LANGUAGE stripped)", got, "C|C|")
+	}
+}
+
+func TestOutputLimited_RejectsOversizedStdout(t *testing.T) {
+	out, err := OutputLimited(5*time.Second, 10, nil, "printf", "this output is definitely longer than ten bytes")
+	if err == nil {
+		t.Fatalf("expected oversized output to be rejected, got output %q and no error", out)
+	}
+	if !strings.Contains(err.Error(), "output exceeded limit of 10 bytes") {
+		t.Errorf("error = %q, want it to mention the 10 byte limit", err.Error())
+	}
+	if int64(len(out)) > 10 {
+		t.Errorf("returned %d bytes, want at most the 10 byte limit", len(out))
+	}
+}
+
+func TestOutputLimited_AllowsOutputWithinLimitAndLayersEnv(t *testing.T) {
+	t.Setenv("AURORA_TEST_LIMITED", "base")
+	out, err := OutputLimited(5*time.Second, 1024, []string{"AURORA_TEST_LIMITED=override"}, "sh", "-c", `printf '%s|%s' "$AURORA_TEST_LIMITED" "$LC_ALL"`)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	// extraEnv overrides the inherited value; LC_ALL is inherited untouched here.
+	if got := string(out); !strings.HasPrefix(got, "override|") {
+		t.Errorf("output = %q, want extraEnv override to win", got)
 	}
 }
 

@@ -83,6 +83,147 @@ func Output(timeout time.Duration, name string, args ...string) ([]byte, error) 
 	return stdout.Bytes(), nil
 }
 
+// OutputC runs the command with a cleaned environment based on os.Environ()
+// where any existing LC_ALL, LANG and LANGUAGE entries are stripped and
+// LC_ALL=C and LANG=C are set, so machine-parsed output (pacman, git, ...)
+// is always in the English/C locale regardless of the user's locale.
+func OutputC(timeout time.Duration, name string, args ...string) ([]byte, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+
+	cmd := exec.CommandContext(ctx, name, args...)
+	cmd.Env = cleanedCEnv()
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+
+	err := cmd.Run()
+	if err != nil {
+		if ctx.Err() == context.DeadlineExceeded {
+			return stdout.Bytes(), fmt.Errorf("`%s %v` timed out after %s", name, args, timeout)
+		}
+		msg := formatStderr(stderr.String())
+		if msg != "" {
+			return stdout.Bytes(), fmt.Errorf("`%s %v` failed: %w: %s", name, args, err, msg)
+		}
+		return stdout.Bytes(), fmt.Errorf("`%s %v` failed: %w", name, args, err)
+	}
+	return stdout.Bytes(), nil
+}
+
+func cleanedCEnv() []string {
+	env := os.Environ()
+	out := make([]string, 0, len(env)+2)
+	for _, kv := range env {
+		key, _, _ := strings.Cut(kv, "=")
+		switch key {
+		case "LC_ALL", "LANG", "LANGUAGE":
+			continue
+		}
+		out = append(out, kv)
+	}
+	out = append(out, "LC_ALL=C", "LANG=C")
+	return out
+}
+
+func layeredEnv(base, extra []string) []string {
+	out := make([]string, 0, len(base)+len(extra))
+	idx := make(map[string]int, len(base)+len(extra))
+	add := func(kv string) {
+		key, _, _ := strings.Cut(kv, "=")
+		if pos, ok := idx[key]; ok {
+			out[pos] = kv
+			return
+		}
+		idx[key] = len(out)
+		out = append(out, kv)
+	}
+	for _, kv := range base {
+		add(kv)
+	}
+	for _, kv := range extra {
+		add(kv)
+	}
+	return out
+}
+
+// limitedWriter buffers at most limit bytes. On overflow it records the
+// overflow, invokes onOverflow (typically cancelling the command context so
+// the process stops producing output) and consumes the rest of the write so
+// the copying goroutine can drain without blocking on a full pipe.
+type limitedWriter struct {
+	buf        bytes.Buffer
+	limit      int64
+	exceeded   bool
+	onOverflow func()
+}
+
+func (w *limitedWriter) Write(p []byte) (int, error) {
+	if w.exceeded {
+		return len(p), nil
+	}
+	remaining := w.limit - int64(w.buf.Len())
+	if remaining < 0 {
+		remaining = 0
+	}
+	if int64(len(p)) > remaining {
+		if n := int(remaining); n > 0 {
+			w.buf.Write(p[:n])
+		}
+		w.exceeded = true
+		if w.onOverflow != nil {
+			w.onOverflow()
+		}
+		return len(p), nil
+	}
+	w.buf.Write(p)
+	return len(p), nil
+}
+
+// OutputLimited runs the command with a deadline, optional extraEnv layered
+// onto os.Environ() (overriding any matching key), and captures stdout into
+// a bounded writer capped at maxBytes (stderr is bounded separately). If
+// stdout exceeds maxBytes the command context is cancelled immediately and
+// an error mentioning the limit is returned instead of exhausting memory.
+func OutputLimited(timeout time.Duration, maxBytes int64, extraEnv []string, name string, args ...string) ([]byte, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+
+	cmd := exec.CommandContext(ctx, name, args...)
+	cmd.Env = layeredEnv(os.Environ(), extraEnv)
+
+	limit := maxBytes
+	if limit < 0 {
+		limit = 0
+	}
+	stdout := &limitedWriter{limit: limit, onOverflow: cancel}
+	const maxStderrBytes = 64 << 10
+	stderrLimit := int64(maxStderrBytes)
+	if limit < stderrLimit {
+		stderrLimit = limit
+	}
+	stderr := &limitedWriter{limit: stderrLimit}
+	cmd.Stdout = stdout
+	cmd.Stderr = stderr
+
+	err := cmd.Run()
+	out := stdout.buf.Bytes()
+	if stdout.exceeded {
+		return out, fmt.Errorf("output exceeded limit of %d bytes", maxBytes)
+	}
+	if err != nil {
+		if ctx.Err() == context.DeadlineExceeded && !stdout.exceeded {
+			return out, fmt.Errorf("`%s %v` timed out after %s", name, args, timeout)
+		}
+		msg := formatStderr(stderr.buf.String())
+		if msg != "" {
+			return out, fmt.Errorf("`%s %v` failed: %w: %s", name, args, err, msg)
+		}
+		return out, fmt.Errorf("`%s %v` failed: %w", name, args, err)
+	}
+	return out, nil
+}
+
 // OutputOrEmpty runs a query where exit code 1 means "no results".
 //
 // It returns (output, nil) for a successful run and for exit 1, and a real

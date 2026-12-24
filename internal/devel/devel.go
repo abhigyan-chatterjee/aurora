@@ -6,11 +6,14 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/url"
 	"os"
 	"path/filepath"
 	"sort"
 	"strings"
+	"syscall"
 	"time"
+	"unicode"
 
 	"github.com/abhigyan-chatterjee/aurora/internal/aur"
 	"github.com/abhigyan-chatterjee/aurora/internal/run"
@@ -55,12 +58,26 @@ type CheckResult struct {
 	Warnings  []error
 }
 
+// MaxLSRemoteBytes bounds `git ls-remote` stdout. It is a variable so tests
+// can shrink it.
+var MaxLSRemoteBytes int64 = 1 << 20 // 1 MiB
+
 // Package-level hooks for unit tests.
 var (
-	lsRemoteFunc      = defaultLSRemote
-	fetchPKGBUILDFunc = aur.FetchPKGBUILD
-	nowFunc           = func() time.Time { return time.Now().UTC() }
+	lsRemoteFunc        = defaultLSRemote
+	fetchPKGBUILDFunc   = aur.FetchPKGBUILD
+	nowFunc             = func() time.Time { return time.Now().UTC() }
+	resolveBuiltSHAFunc = defaultResolveBuiltSHA
 )
+
+// CheckOptions controls a devel check.
+type CheckOptions struct {
+	Parallelism int
+	// PersistBaselines records first-time observations in devel.json. When
+	// false (e.g. a dry run) the state file is never touched and no
+	// baselines are reported as recorded.
+	PersistBaselines bool
+}
 
 // IsDevelPackage reports whether name is a -git development package.
 func IsDevelPackage(name string) bool {
@@ -160,6 +177,112 @@ func SaveState(s State) error {
 	return nil
 }
 
+// mutateState runs fn against the current devel state under an exclusive
+// cross-process file lock (syscall.Flock on devel.json.lock), reloading the
+// state inside the lock so concurrent updates to other packages are merged
+// rather than lost. If the reload fails (corrupt or unreadable devel.json)
+// the error is returned immediately and devel.json is left untouched. fn
+// reports whether it changed the state; the state is only saved when it did.
+func mutateState(fn func(State) (bool, error)) error {
+	path, err := StatePath()
+	if err != nil {
+		return err
+	}
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return fmt.Errorf("could not create state directory %s: %w", dir, err)
+	}
+
+	lockPath := filepath.Join(dir, "devel.json.lock")
+	lockFile, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR, 0o644)
+	if err != nil {
+		return fmt.Errorf("could not open state lock file %s: %w", lockPath, err)
+	}
+	defer lockFile.Close()
+	if err := syscall.Flock(int(lockFile.Fd()), syscall.LOCK_EX); err != nil {
+		return fmt.Errorf("could not lock state file %s: %w", lockPath, err)
+	}
+	defer func() { _ = syscall.Flock(int(lockFile.Fd()), syscall.LOCK_UN) }()
+
+	state, err := LoadState()
+	if err != nil {
+		return err
+	}
+	if state == nil {
+		state = State{}
+	}
+	changed, err := fn(state)
+	if err != nil {
+		return err
+	}
+	if !changed {
+		return nil
+	}
+	return SaveState(state)
+}
+
+// ValidateGitSource reports whether src is safe to hand to `git ls-remote`:
+// a network URL (https/http/ssh/git with a host) that cannot be mistaken for
+// a command-line option or a local/ext transport, and a ref that is HEAD or
+// a fully-qualified branch ref.
+func ValidateGitSource(src GitSource) error {
+	rawURL := src.URL
+	if rawURL == "" {
+		return errors.New("empty git URL")
+	}
+	if strings.HasPrefix(rawURL, "-") {
+		return fmt.Errorf("invalid git URL %q: must not start with '-'", rawURL)
+	}
+	if hasSpaceOrControl(rawURL) {
+		return fmt.Errorf("invalid git URL %q: must not contain whitespace or control characters", rawURL)
+	}
+	u, err := url.Parse(rawURL)
+	if err != nil {
+		return fmt.Errorf("invalid git URL %q: %w", rawURL, err)
+	}
+	switch strings.ToLower(u.Scheme) {
+	case "https", "http", "ssh", "git":
+	default:
+		return fmt.Errorf("invalid git URL %q: unsupported scheme %q", rawURL, u.Scheme)
+	}
+	if u.Host == "" {
+		return fmt.Errorf("invalid git URL %q: missing host", rawURL)
+	}
+
+	ref := src.Ref
+	if ref == "" {
+		return errors.New("empty git ref")
+	}
+	if strings.HasPrefix(ref, "-") {
+		return fmt.Errorf("invalid git ref %q: must not start with '-'", ref)
+	}
+	if hasSpaceOrControl(ref) {
+		return fmt.Errorf("invalid git ref %q: must not contain whitespace or control characters", ref)
+	}
+	if strings.Contains(ref, "..") {
+		return fmt.Errorf("invalid git ref %q: must not contain '..'", ref)
+	}
+	if ref == "HEAD" {
+		return nil
+	}
+	if branch, ok := strings.CutPrefix(ref, "refs/heads/"); ok {
+		if strings.TrimSpace(branch) == "" {
+			return fmt.Errorf("invalid git ref %q: empty branch name", ref)
+		}
+		return nil
+	}
+	return fmt.Errorf("invalid git ref %q: must be HEAD or refs/heads/<branch>", ref)
+}
+
+func hasSpaceOrControl(s string) bool {
+	for _, r := range s {
+		if r < 0x20 || r == 0x7f || unicode.IsSpace(r) {
+			return true
+		}
+	}
+	return false
+}
+
 // ExtractGitSources extracts deduplicated floating git sources from a PKGBUILD.
 // Pinned sources such as #tag=... and #commit=... and non-git entries are skipped.
 func ExtractGitSources(pkgbuild string) []GitSource {
@@ -224,6 +347,9 @@ func ExtractGitSources(pkgbuild string) []GitSource {
 		}
 
 		src := GitSource{URL: repoURL, Ref: ref}
+		if err := ValidateGitSource(src); err != nil {
+			continue
+		}
 		if _, exists := seen[src]; exists {
 			continue
 		}
@@ -280,7 +406,10 @@ func ParseLSRemote(output string, ref string) (string, error) {
 }
 
 func defaultLSRemote(repoURL, ref string) (string, error) {
-	out, err := run.Output(run.QueryTimeout, "git", "ls-remote", repoURL, ref)
+	if err := ValidateGitSource(GitSource{URL: repoURL, Ref: ref}); err != nil {
+		return "", err
+	}
+	out, err := run.OutputLimited(run.QueryTimeout, MaxLSRemoteBytes, []string{"GIT_ALLOW_PROTOCOL=http:https:ssh:git"}, "git", "ls-remote", "--", repoURL, ref)
 	if err != nil {
 		return "", err
 	}
@@ -302,10 +431,210 @@ func LoadPKGBUILD(pkg string) (string, error) {
 	return fetchPKGBUILDFunc(pkg)
 }
 
+// ResolveBuiltSHA returns the exact upstream SHA that makepkg built for pkg,
+// read from the local clone makepkg created in the build cache (no network).
+// It is a thin wrapper over the injectable resolveBuiltSHAFunc hook.
+func ResolveBuiltSHA(pkg string, src GitSource) (string, error) {
+	if resolveBuiltSHAFunc == nil {
+		return defaultResolveBuiltSHA(pkg, src)
+	}
+	return resolveBuiltSHAFunc(pkg, src)
+}
+
+func defaultResolveBuiltSHA(pkg string, src GitSource) (string, error) {
+	cacheDir, err := aur.CacheDir()
+	if err != nil {
+		return "", err
+	}
+	pkgDir := filepath.Join(cacheDir, pkg)
+
+	var candidates []string
+	seenCand := make(map[string]struct{})
+	addCand := func(dir string) {
+		if dir == "" {
+			return
+		}
+		if _, ok := seenCand[dir]; ok {
+			return
+		}
+		seenCand[dir] = struct{}{}
+		candidates = append(candidates, dir)
+	}
+
+	// Derived names first: explicit rename prefixes from the PKGBUILD (best
+	// effort; the scan below covers cases derivation cannot resolve), then
+	// the repo basename with and without a trailing .git.
+	for _, name := range builtSHACandidateNames(pkg, src) {
+		addCand(filepath.Join(pkgDir, name))
+		addCand(filepath.Join(pkgDir, "src", name))
+	}
+
+	// Fallback scan: every immediate subdirectory of the build dir and its
+	// src/ dir that is a git working tree or bare repo. This finds clones
+	// under an explicit `name::git+...` rename as well as plain basenames.
+	for _, base := range []string{pkgDir, filepath.Join(pkgDir, "src")} {
+		entries, err := os.ReadDir(base)
+		if err != nil {
+			continue
+		}
+		names := make([]string, 0, len(entries))
+		for _, e := range entries {
+			if e.IsDir() {
+				names = append(names, e.Name())
+			}
+		}
+		sort.Strings(names)
+		for _, name := range names {
+			addCand(filepath.Join(base, name))
+		}
+	}
+
+	var lastErr error
+	for _, dir := range candidates {
+		sha, err := builtSHAInDir(dir)
+		if err == nil {
+			return sha, nil
+		}
+		lastErr = err
+	}
+	if lastErr != nil {
+		return "", fmt.Errorf("%s: could not resolve built SHA from local clone: %w", pkg, lastErr)
+	}
+	return "", fmt.Errorf("%s: could not resolve built SHA from local clone", pkg)
+}
+
+// builtSHAInDir runs `git -C dir rev-parse HEAD` when dir looks like a git
+// repository (a .git entry in a working tree, or a HEAD file in a bare repo)
+// and returns the lowercase SHA it reports.
+func builtSHAInDir(dir string) (string, error) {
+	fi, err := os.Stat(dir)
+	if err != nil {
+		return "", err
+	}
+	if !fi.IsDir() {
+		return "", fmt.Errorf("%s is not a directory", dir)
+	}
+	if !isGitRepoDir(dir) {
+		return "", fmt.Errorf("%s is not a git repository", dir)
+	}
+	out, err := run.OutputC(run.QueryTimeout, "git", "-C", dir, "rev-parse", "HEAD")
+	if err != nil {
+		return "", err
+	}
+	sha := strings.ToLower(strings.TrimSpace(string(out)))
+	if !isValidSHA(sha) {
+		return "", fmt.Errorf("git -C %s rev-parse HEAD returned invalid SHA %q", dir, sha)
+	}
+	return sha, nil
+}
+
+func isGitRepoDir(dir string) bool {
+	if _, err := os.Stat(filepath.Join(dir, ".git")); err == nil {
+		return true
+	}
+	if fi, err := os.Stat(filepath.Join(dir, "HEAD")); err == nil && !fi.IsDir() {
+		return true
+	}
+	return false
+}
+
+// builtSHACandidateNames derives the directory names makepkg would have
+// cloned a git source into: explicit `name::git+...` rename prefixes found
+// in the package's PKGBUILD, then the repo basename with and without .git.
+func builtSHACandidateNames(pkg string, src GitSource) []string {
+	var out []string
+	seen := make(map[string]struct{})
+	add := func(name string) {
+		name = strings.TrimSpace(name)
+		if name == "" || strings.Contains(name, "/") || strings.Contains(name, `\`) {
+			return
+		}
+		if _, ok := seen[name]; ok {
+			return
+		}
+		seen[name] = struct{}{}
+		out = append(out, name)
+	}
+
+	if pkgbuild, err := LoadPKGBUILD(pkg); err == nil {
+		info := aur.ParsePKGBUILD(pkgbuild)
+		vars := make(map[string]string, 3)
+		if info.PackageName != "" {
+			vars["pkgname"] = info.PackageName
+		}
+		if info.URL != "" {
+			vars["url"] = info.URL
+		}
+		if base := extractTopLevelScalar(pkgbuild, "_pkgname"); base != "" {
+			vars["_pkgname"] = base
+		}
+		for _, raw0 := range info.Sources {
+			raw := raw0
+			if len(vars) > 0 {
+				raw = expandVars(raw, vars)
+			}
+			sep := strings.Index(raw, "::")
+			if sep <= 0 {
+				continue
+			}
+			rest := raw[sep+2:]
+			lowerRest := strings.ToLower(rest)
+			gitIdx := strings.Index(lowerRest, "git+")
+			if gitIdx < 0 {
+				continue
+			}
+			rawURL := rest[gitIdx+4:]
+			repoURL, _, _ := strings.Cut(rawURL, "#")
+			repoURL = strings.TrimSpace(stripSigned(repoURL))
+			if src.URL == "" || repoURL == src.URL {
+				add(raw[:sep])
+			}
+		}
+	}
+
+	for _, name := range repoBaseNames(src.URL) {
+		add(name)
+	}
+	return out
+}
+
+func repoBaseNames(rawURL string) []string {
+	s := strings.TrimSpace(rawURL)
+	if idx := strings.IndexAny(s, "#?"); idx >= 0 {
+		s = s[:idx]
+	}
+	s = strings.TrimRight(s, "/")
+	base := s
+	if idx := strings.LastIndex(s, "/"); idx >= 0 {
+		base = s[idx+1:]
+	} else if idx := strings.LastIndex(s, ":"); idx >= 0 {
+		// scp-like syntax git@host:owner/repo.git (already handled above
+		// when a slash follows the colon, kept for completeness).
+		base = s[idx+1:]
+	}
+	if base == "" {
+		return nil
+	}
+	names := []string{base}
+	if trimmed := strings.TrimSuffix(base, ".git"); trimmed != base && trimmed != "" {
+		names = []string{trimmed, base}
+	}
+	return names
+}
+
 // Check inspects installed -git packages in foreign for new upstream commits.
-// First-time observations (or changed repo URL/ref) are recorded as baselines.
-// Errors are collected in Warnings without aborting other packages.
+// First-time observations (or changed repo URL/ref) are recorded as baselines
+// (see CheckWithOptions with PersistBaselines true).
 func Check(foreign map[string]string, parallelism int) CheckResult {
+	return CheckWithOptions(foreign, CheckOptions{Parallelism: parallelism, PersistBaselines: true})
+}
+
+// CheckWithOptions is Check with explicit control over baseline persistence.
+// Errors are collected in Warnings without aborting other packages. Baselines
+// are only reported in the result after they have actually been persisted
+// under the state lock; when persistence is disabled or the existing state
+// is unreadable, devel.json is left untouched and Baselines stays empty.
+func CheckWithOptions(foreign map[string]string, opts CheckOptions) CheckResult {
 	var res CheckResult
 
 	var gitPkgs []string
@@ -320,10 +649,13 @@ func Check(foreign map[string]string, parallelism int) CheckResult {
 	sort.Strings(gitPkgs)
 
 	state, err := LoadState()
+	stateUnreadable := false
 	if err != nil {
 		res.Warnings = append(res.Warnings, fmt.Errorf("could not load devel state: %w", err))
 		state = State{}
+		stateUnreadable = true
 	}
+	parallelism := opts.Parallelism
 
 	type pkgOutcome struct {
 		upgrade  *Upgrade
@@ -377,6 +709,7 @@ func Check(foreign map[string]string, parallelism int) CheckResult {
 		return nil
 	})
 
+	pendingBaselines := make(map[string]RepoState)
 	for i, pkg := range gitPkgs {
 		out := outcomes[i]
 		if out.warning != nil {
@@ -386,28 +719,60 @@ func Check(foreign map[string]string, parallelism int) CheckResult {
 			res.Upgrades = append(res.Upgrades, *out.upgrade)
 		}
 		if out.baseline != nil {
-			state[pkg] = *out.baseline
-			res.Baselines = append(res.Baselines, pkg)
+			pendingBaselines[pkg] = *out.baseline
 		}
 	}
 
 	sort.Slice(res.Upgrades, func(i, j int) bool {
 		return res.Upgrades[i].Name < res.Upgrades[j].Name
 	})
-	sort.Strings(res.Baselines)
 
-	if len(res.Baselines) > 0 {
-		if err := SaveState(state); err != nil {
+	if opts.PersistBaselines && !stateUnreadable && len(pendingBaselines) > 0 {
+		err := mutateState(func(current State) (bool, error) {
+			changed := false
+			for pkg, baseline := range pendingBaselines {
+				if existing, ok := current[pkg]; ok &&
+					existing.RepoURL == baseline.RepoURL &&
+					existing.Ref == baseline.Ref &&
+					strings.EqualFold(existing.SHA, baseline.SHA) {
+					continue
+				}
+				current[pkg] = baseline
+				changed = true
+			}
+			return changed, nil
+		})
+		if err != nil {
+			// Baselines were not persisted: report the failure and do not
+			// claim any baseline was recorded.
 			res.Warnings = append(res.Warnings, fmt.Errorf("could not save devel state: %w", err))
+		} else {
+			for pkg := range pendingBaselines {
+				res.Baselines = append(res.Baselines, pkg)
+			}
+			sort.Strings(res.Baselines)
 		}
 	}
 
 	return res
 }
 
-// RecordInstalled queries the current upstream SHA for a -git package and saves
-// it in devel.json. It is a no-op for non-devel packages.
+// RecordInstalled records the SHA that was actually built for a -git package
+// in devel.json, resolving it from the local makepkg clone. It is a no-op
+// for non-devel packages. Callers that observed a candidate SHA before the
+// build should prefer RecordInstalledWithFallback with that SHA.
 func RecordInstalled(pkg string) error {
+	return RecordInstalledWithFallback(pkg, "")
+}
+
+// RecordInstalledWithFallback records the built SHA for pkg, preferring the
+// exact commit resolved from the local clone makepkg built and falling back
+// to fallbackSHA (the candidate observed before the build, e.g. during
+// `aurora update --devel`). It never queries the remote upstream after the
+// build: if neither source yields a valid SHA it returns an error without
+// touching devel.json. The write merges under the state lock and preserves
+// a corrupt existing state file (returning its load error instead).
+func RecordInstalledWithFallback(pkg string, fallbackSHA string) error {
 	if !IsDevelPackage(pkg) {
 		return nil
 	}
@@ -423,22 +788,40 @@ func RecordInstalled(pkg string) error {
 	}
 	src := sources[0]
 
-	sha, err := lsRemoteFunc(src.URL, src.Ref)
-	if err != nil {
-		return fmt.Errorf("%s: git ls-remote %s (%s) failed: %w", pkg, src.URL, src.Ref, err)
+	sha, resolveErr := "", error(nil)
+	if resolveBuiltSHAFunc != nil {
+		sha, resolveErr = resolveBuiltSHAFunc(pkg, src)
+	} else {
+		sha, resolveErr = defaultResolveBuiltSHA(pkg, src)
+	}
+	if !isValidSHA(sha) {
+		if isValidSHA(fallbackSHA) {
+			sha = strings.ToLower(fallbackSHA)
+		} else if resolveErr != nil {
+			return fmt.Errorf("%s: could not determine built SHA: %w", pkg, resolveErr)
+		} else {
+			return fmt.Errorf("%s: could not determine built SHA: resolver returned invalid SHA %q", pkg, sha)
+		}
+	} else {
+		sha = strings.ToLower(sha)
 	}
 
-	state, err := LoadState()
-	if err != nil {
-		return err
-	}
-	state[pkg] = RepoState{
-		RepoURL:   src.URL,
-		Ref:       src.Ref,
-		SHA:       sha,
-		UpdatedAt: nowFunc(),
-	}
-	return SaveState(state)
+	return mutateState(func(state State) (bool, error) {
+		next := RepoState{
+			RepoURL:   src.URL,
+			Ref:       src.Ref,
+			SHA:       sha,
+			UpdatedAt: nowFunc(),
+		}
+		if existing, ok := state[pkg]; ok &&
+			existing.RepoURL == next.RepoURL &&
+			existing.Ref == next.Ref &&
+			strings.EqualFold(existing.SHA, next.SHA) {
+			return false, nil
+		}
+		state[pkg] = next
+		return true, nil
+	})
 }
 
 func isValidSHA(s string) bool {
@@ -571,7 +954,9 @@ func stripComment(line string) string {
 		case '"', '\'':
 			quote = ch
 		case '#':
-			return line[:i]
+			if i == 0 || line[i-1] == ' ' || line[i-1] == '\t' {
+				return line[:i]
+			}
 		}
 	}
 	return line

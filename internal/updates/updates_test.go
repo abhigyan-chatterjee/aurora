@@ -109,7 +109,7 @@ func TestCollectWithOptions_NoDevelDoesNotCallCheck(t *testing.T) {
 		return []resolve.AURResult{{Name: "foo-git", Version: "1.0", Maintainer: "alice"}}, nil
 	}
 	isNewerVersion = func(current, candidate string) bool { return false }
-	checkDevel = func(foreign map[string]string, parallelism int) devel.CheckResult {
+	checkDevel = func(foreign map[string]string, opts devel.CheckOptions) devel.CheckResult {
 		called = true
 		return devel.CheckResult{}
 	}
@@ -134,7 +134,7 @@ func TestCollectWithOptions_DevelMergesGitUpgrades(t *testing.T) {
 		}}, nil
 	}
 	isNewerVersion = func(current, candidate string) bool { return false }
-	checkDevel = func(foreign map[string]string, parallelism int) devel.CheckResult {
+	checkDevel = func(foreign map[string]string, opts devel.CheckOptions) devel.CheckResult {
 		return devel.CheckResult{
 			Upgrades: []devel.Upgrade{{
 				Name:         "foo-git",
@@ -163,6 +163,15 @@ func TestCollectWithOptions_DevelMergesGitUpgrades(t *testing.T) {
 	if e.OutOfDateSince != 1700000000 || !e.OutOfDate {
 		t.Errorf("OutOfDateSince=%d OutOfDate=%v, want 1700000000 true", e.OutOfDateSince, e.OutOfDate)
 	}
+	if !e.HasAURMeta {
+		t.Errorf("HasAURMeta = false, want true when the AUR RPC returned this package")
+	}
+	if !e.IsDevelUpgrade {
+		t.Errorf("IsDevelUpgrade = false, want true for a git SHA upgrade")
+	}
+	if e.DevelCandidateSHA != "bbbbbbb2222222222222222222222222222222" {
+		t.Errorf("DevelCandidateSHA = %q, want the observed candidate SHA", e.DevelCandidateSHA)
+	}
 	if len(report.DevelBaselines) != 1 || report.DevelBaselines[0] != "bar-git" {
 		t.Errorf("DevelBaselines = %v, want [bar-git]", report.DevelBaselines)
 	}
@@ -182,7 +191,7 @@ func TestCollectWithOptions_DevelDeduplicatesVercmp(t *testing.T) {
 		}}, nil
 	}
 	isNewerVersion = func(current, candidate string) bool { return true }
-	checkDevel = func(foreign map[string]string, parallelism int) devel.CheckResult {
+	checkDevel = func(foreign map[string]string, opts devel.CheckOptions) devel.CheckResult {
 		return devel.CheckResult{
 			Upgrades: []devel.Upgrade{{
 				Name:         "foo-git",
@@ -200,10 +209,110 @@ func TestCollectWithOptions_DevelDeduplicatesVercmp(t *testing.T) {
 			if e.Candidate != "2.0" {
 				t.Errorf("expected vercmp entry kept (Candidate 2.0), got %q", e.Candidate)
 			}
+			if !e.HasAURMeta {
+				t.Errorf("vercmp entry HasAURMeta = false, want true (AUR RPC returned it)")
+			}
+			if e.IsDevelUpgrade {
+				t.Errorf("vercmp entry IsDevelUpgrade = true, want false (kept entry is the vercmp upgrade)")
+			}
 		}
 	}
 	if count != 1 {
 		t.Errorf("foo-git appears %d times, want 1; entries=%+v", count, report.Entries)
+	}
+}
+
+func TestCollectWithOptions_DevelWithoutAURMeta(t *testing.T) {
+	installTestHooks(t)
+	getForeignPackages = func() (map[string]string, error) {
+		return map[string]string{"foo-git": "1.0", "bar-git": "1.0"}, nil
+	}
+	// Only foo-git exists on the AUR RPC; bar-git is foreign-only.
+	getAURInfoBatch = func(names []string) ([]resolve.AURResult, error) {
+		return []resolve.AURResult{{Name: "foo-git", Version: "1.0", Maintainer: "alice"}}, nil
+	}
+	isNewerVersion = func(current, candidate string) bool { return false }
+	checkDevel = func(foreign map[string]string, opts devel.CheckOptions) devel.CheckResult {
+		return devel.CheckResult{Upgrades: []devel.Upgrade{
+			{Name: "foo-git", CurrentSHA: "aaaaaaa1111111111111111111111111111111", CandidateSHA: "bbbbbbb2222222222222222222222222222222"},
+			{Name: "bar-git", CurrentSHA: "ccccccc3333333333333333333333333333333", CandidateSHA: "ddddddd4444444444444444444444444444444"},
+		}}
+	}
+
+	report := CollectWithOptions(Options{Parallelism: 2, Devel: true})
+	if len(report.Entries) != 2 {
+		t.Fatalf("expected 2 entries, got %+v", report.Entries)
+	}
+	byName := make(map[string]Entry, len(report.Entries))
+	for _, e := range report.Entries {
+		byName[e.Name] = e
+	}
+	foo := byName["foo-git"]
+	if !foo.HasAURMeta || !foo.IsDevelUpgrade || foo.DevelCandidateSHA != "bbbbbbb2222222222222222222222222222222" {
+		t.Errorf("foo-git entry = %+v, want HasAURMeta/IsDevelUpgrade true with candidate SHA", foo)
+	}
+	bar := byName["bar-git"]
+	if bar.HasAURMeta {
+		t.Errorf("bar-git HasAURMeta = true, want false (not returned by the AUR RPC)")
+	}
+	if !bar.IsDevelUpgrade || bar.DevelCandidateSHA != "ddddddd4444444444444444444444444444444" {
+		t.Errorf("bar-git entry = %+v, want IsDevelUpgrade true with candidate SHA", bar)
+	}
+	if bar.Maintainer != "" || bar.OutOfDate {
+		t.Errorf("bar-git meta = maintainer %q outOfDate %v, want empty/false without AUR meta", bar.Maintainer, bar.OutOfDate)
+	}
+}
+
+func TestCollectWithOptions_DryRunPassesPersistBaselinesFalse(t *testing.T) {
+	installTestHooks(t)
+	getForeignPackages = func() (map[string]string, error) {
+		return map[string]string{"foo-git": "1.0"}, nil
+	}
+	getAURInfoBatch = func(names []string) ([]resolve.AURResult, error) {
+		return []resolve.AURResult{{Name: "foo-git", Version: "1.0"}}, nil
+	}
+	isNewerVersion = func(current, candidate string) bool { return false }
+
+	var gotOpts []devel.CheckOptions
+	checkDevel = func(foreign map[string]string, opts devel.CheckOptions) devel.CheckResult {
+		gotOpts = append(gotOpts, opts)
+		return devel.CheckResult{}
+	}
+
+	CollectWithOptions(Options{Parallelism: 3, Devel: true, DryRun: true})
+	CollectWithOptions(Options{Parallelism: 5, Devel: true, DryRun: false})
+
+	if len(gotOpts) != 2 {
+		t.Fatalf("checkDevel called %d times, want 2", len(gotOpts))
+	}
+	if gotOpts[0].Parallelism != 3 || gotOpts[0].PersistBaselines {
+		t.Errorf("dry-run opts = %+v, want Parallelism 3 and PersistBaselines false", gotOpts[0])
+	}
+	if gotOpts[1].Parallelism != 5 || !gotOpts[1].PersistBaselines {
+		t.Errorf("normal opts = %+v, want Parallelism 5 and PersistBaselines true", gotOpts[1])
+	}
+}
+
+func TestCollectWithOptions_VercmpHasAURMeta(t *testing.T) {
+	installTestHooks(t)
+	getForeignPackages = func() (map[string]string, error) {
+		return map[string]string{"foo": "1.0"}, nil
+	}
+	getAURInfoBatch = func(names []string) ([]resolve.AURResult, error) {
+		return []resolve.AURResult{{Name: "foo", Version: "2.0", Maintainer: "alice"}}, nil
+	}
+	isNewerVersion = func(current, candidate string) bool { return true }
+
+	report := CollectWithOptions(Options{Parallelism: 2, Devel: false})
+	if len(report.Entries) != 1 {
+		t.Fatalf("expected 1 entry, got %+v", report.Entries)
+	}
+	e := report.Entries[0]
+	if !e.HasAURMeta {
+		t.Errorf("HasAURMeta = false, want true for a vercmp upgrade from AUR RPC data")
+	}
+	if e.IsDevelUpgrade || e.DevelCandidateSHA != "" {
+		t.Errorf("entry = %+v, want no devel-upgrade marking for a plain vercmp upgrade", e)
 	}
 }
 

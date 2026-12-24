@@ -21,6 +21,10 @@ var ErrPackageNotFound = errors.New("package not found in the AUR")
 // at a local server.
 var aurCgitBase = "https://aur.archlinux.org/cgit/aur.git/plain/PKGBUILD"
 
+// maxPKGBUILDBytes bounds a fetched PKGBUILD body. It is a variable so tests
+// can shrink it.
+var maxPKGBUILDBytes int64 = 2 << 20 // 2 MiB
+
 // PKGBUILDInfo holds metadata extracted from a PKGBUILD.
 //
 // The parser reads assignments by key, line by line. It never searches the file
@@ -75,9 +79,12 @@ func FetchPKGBUILD(packageName string) (string, error) {
 		return "", fmt.Errorf("received HTTP status %s when fetching PKGBUILD", resp.Status)
 	}
 
-	bodyBytes, err := io.ReadAll(resp.Body)
+	bodyBytes, err := io.ReadAll(io.LimitReader(resp.Body, maxPKGBUILDBytes+1))
 	if err != nil {
 		return "", fmt.Errorf("error reading PKGBUILD response: %v", err)
+	}
+	if int64(len(bodyBytes)) > maxPKGBUILDBytes {
+		return "", fmt.Errorf("PKGBUILD exceeded maximum size of %d bytes", maxPKGBUILDBytes)
 	}
 
 	content := string(bodyBytes)
@@ -189,7 +196,10 @@ func ParsePKGBUILD(content string) PKGBUILDInfo {
 }
 
 // stripLineComment removes a trailing # comment that is not inside a quoted
-// string. A line that is entirely a comment returns "".
+// string. Following the POSIX/bash rule, an unquoted # only starts a comment
+// at the start of a word (beginning of line or after whitespace), so fragments
+// such as `#branch=main` in an unquoted git URL are preserved. A line that is
+// entirely a comment returns "".
 func stripLineComment(line string) string {
 	var quote byte
 	for i := 0; i < len(line); i++ {
@@ -204,7 +214,9 @@ func stripLineComment(line string) string {
 		case '"', '\'':
 			quote = ch
 		case '#':
-			return line[:i]
+			if i == 0 || line[i-1] == ' ' || line[i-1] == '\t' {
+				return line[:i]
+			}
 		}
 	}
 	return line

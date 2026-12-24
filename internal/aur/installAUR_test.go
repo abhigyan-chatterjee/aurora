@@ -1,6 +1,9 @@
 package aur
 
-import "testing"
+import (
+	"reflect"
+	"testing"
+)
 
 func TestIsValidPackageName(t *testing.T) {
 	valid := []string{
@@ -41,6 +44,15 @@ func TestIsValidPackageName(t *testing.T) {
 		if isValidPackageName(name) {
 			t.Errorf("expected %q to be invalid AUR package name, got true", name)
 		}
+	}
+}
+
+func TestMakepkgArgs(t *testing.T) {
+	if got, want := makepkgArgs(false), []string{"-si", "--needed", "--noconfirm"}; !reflect.DeepEqual(got, want) {
+		t.Errorf("makepkgArgs(false) = %v, want %v (default keeps --needed)", got, want)
+	}
+	if got, want := makepkgArgs(true), []string{"-si", "--noconfirm"}; !reflect.DeepEqual(got, want) {
+		t.Errorf("makepkgArgs(true) = %v, want %v (--needed omitted so unchanged pkgver still installs)", got, want)
 	}
 }
 

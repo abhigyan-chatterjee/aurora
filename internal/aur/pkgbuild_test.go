@@ -1,6 +1,11 @@
 package aur
 
-import "testing"
+import (
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+)
 
 // Fixtures are ordered to match real AUR packages. The first mirrors paru,
 // whose makedepends line precedes depends: that ordering is what the old
@@ -153,6 +158,66 @@ build() {
 `)
 
 	assertStrings(t, "Depends", info.Depends, []string{"glibc"})
+}
+
+func TestParsePKGBUILD_UnquotedGitFragmentsPreserved(t *testing.T) {
+	info := ParsePKGBUILD(`pkgname=frag
+pkgver=1.0
+source=(git+https://example.com/repo.git#branch=main git+https://example.com/other.git#tag=v1.0)
+depends=(glibc)
+`)
+	assertStrings(t, "Sources", info.Sources, []string{
+		"git+https://example.com/repo.git#branch=main",
+		"git+https://example.com/other.git#tag=v1.0",
+	})
+	assertStrings(t, "Depends", info.Depends, []string{"glibc"})
+}
+
+func TestParsePKGBUILD_RealCommentsStillStripped(t *testing.T) {
+	info := ParsePKGBUILD(`pkgname=commented
+pkgver=1.0 # the version
+# a full-line comment: depends=(not-a-dep)
+depends=(glibc) # runtime deps
+source=(git+https://example.com/repo.git#branch=main) # the source
+`)
+	if info.Version != "1.0" {
+		t.Errorf("Version = %q, want %q (trailing comment stripped)", info.Version, "1.0")
+	}
+	assertStrings(t, "Depends", info.Depends, []string{"glibc"})
+	assertStrings(t, "Sources", info.Sources, []string{"git+https://example.com/repo.git#branch=main"})
+
+	// Direct unit checks of the POSIX rule.
+	cases := map[string]string{
+		"# comment":          "",
+		"foo=bar # comment":  "foo=bar ",
+		"foo=bar\t# comment": "foo=bar\t",
+		"git+https://example.com/r.git#branch=main":       "git+https://example.com/r.git#branch=main",
+		"git+https://example.com/r.git#tag=v1.0 # pinned": "git+https://example.com/r.git#tag=v1.0 ",
+		"'quoted # not comment'":                          "'quoted # not comment'",
+	}
+	for in, want := range cases {
+		if got := stripLineComment(in); got != want {
+			t.Errorf("stripLineComment(%q) = %q, want %q", in, got, want)
+		}
+	}
+}
+
+func TestFetchPKGBUILD_OversizedRejected(t *testing.T) {
+	original := maxPKGBUILDBytes
+	maxPKGBUILDBytes = 16
+	t.Cleanup(func() { maxPKGBUILDBytes = original })
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(strings.Repeat("a", 200)))
+	}))
+	defer srv.Close()
+	setCgitBase(t, srv.URL)
+
+	if _, err := FetchPKGBUILD("toobig"); err == nil {
+		t.Fatal("expected an oversized PKGBUILD to be rejected")
+	} else if !strings.Contains(err.Error(), "exceeded maximum size") {
+		t.Errorf("error = %q, want it to mention the maximum size", err.Error())
+	}
 }
 
 func TestStripVersionConstraint(t *testing.T) {

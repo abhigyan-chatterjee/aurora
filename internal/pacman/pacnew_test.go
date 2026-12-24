@@ -5,7 +5,10 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"sort"
+	"sync/atomic"
 	"testing"
+	"time"
 )
 
 func TestParsePacdiffOutput(t *testing.T) {
@@ -31,6 +34,14 @@ func TestParsePacdiffOutput(t *testing.T) {
 				"/etc/locale.gen.pacsave",
 				"/etc/pacman.conf.pacnew",
 				"/etc/systemd/journald.conf.pacnew",
+			},
+		},
+		{
+			name: "rejects pacorig and other extensions",
+			in:   "/etc/foo.conf.pacorig\n/etc/bar.conf.pacnew\n/etc/baz.conf.pacsave\n/etc/qux.conf\n/etc/nested.pacnew.bak\n",
+			want: []string{
+				"/etc/bar.conf.pacnew",
+				"/etc/baz.conf.pacsave",
 			},
 		},
 	}
@@ -106,6 +117,108 @@ func TestWalkPacnewDir(t *testing.T) {
 	}
 }
 
+func TestParsePacdiffOutput_RelativeBecomesAbsolute(t *testing.T) {
+	rel := filepath.Join("etc", "rel.conf.pacnew")
+	abs, err := filepath.Abs(rel)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := ParsePacdiffOutput(rel + "\n" + "./" + filepath.ToSlash(rel) + "\n/etc/abs.pacsave\n")
+	want := []string{abs, "/etc/abs.pacsave"}
+	sort.Strings(want)
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("ParsePacdiffOutput(relative) = %v, want %v", got, want)
+	}
+	for _, p := range got {
+		if !filepath.IsAbs(p) {
+			t.Errorf("returned path %q is not absolute", p)
+		}
+	}
+}
+
+func TestWalkPacnewDir_SkipsBrokenAndDirSymlinks(t *testing.T) {
+	root := t.TempDir()
+
+	real := filepath.Join(root, "real.txt")
+	if err := os.WriteFile(real, []byte("real"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	// Symlink to a regular file, named like a pacnew: collected via the link path.
+	goodLink := filepath.Join(root, "good.pacnew")
+	if err := os.Symlink(real, goodLink); err != nil {
+		t.Fatal(err)
+	}
+	// Broken symlink ending in .pacnew: skipped.
+	broken := filepath.Join(root, "broken.pacnew")
+	if err := os.Symlink(filepath.Join(root, "does-not-exist-target"), broken); err != nil {
+		t.Fatal(err)
+	}
+	// Symlink to a directory ending in .pacnew: skipped.
+	dirTarget := filepath.Join(root, "actualdir")
+	if err := os.Mkdir(dirTarget, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	dirLink := filepath.Join(root, "dirlink.pacnew")
+	if err := os.Symlink(dirTarget, dirLink); err != nil {
+		t.Fatal(err)
+	}
+
+	got, err := WalkPacnewDir(root)
+	if err != nil {
+		t.Fatalf("WalkPacnewDir() unexpected error: %v", err)
+	}
+	want := []string{goodLink}
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("WalkPacnewDir() = %v, want %v", got, want)
+	}
+}
+
+// A subdirectory (or entry) that vanishes mid-walk must be tolerated, not
+// fail the whole traversal. A goroutine repeatedly removes and recreates a
+// victim subdirectory while the walk runs; the walk must never surface the
+// resulting ErrNotExist.
+func TestWalkPacnewDir_ToleratesVanishedSubdir(t *testing.T) {
+	root := t.TempDir()
+	stable := filepath.Join(root, "stable.pacnew")
+	if err := os.WriteFile(stable, []byte("stable"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	victim := filepath.Join(root, "victim")
+	victimFile := filepath.Join(victim, "gone.pacnew")
+
+	stop := atomic.Bool{}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for !stop.Load() {
+			_ = os.RemoveAll(victim)
+			_ = os.MkdirAll(victim, 0o755)
+			_ = os.WriteFile(victimFile, []byte("gone"), 0o644)
+			time.Sleep(time.Millisecond)
+		}
+	}()
+	defer func() {
+		stop.Store(true)
+		<-done
+	}()
+
+	for i := 0; i < 50; i++ {
+		got, err := WalkPacnewDir(root)
+		if err != nil {
+			t.Fatalf("walk %d: vanished subdir must be tolerated, got error: %v", i, err)
+		}
+		found := false
+		for _, p := range got {
+			if p == stable {
+				found = true
+			}
+		}
+		if !found {
+			t.Fatalf("walk %d: stable file missing from %v", i, got)
+		}
+	}
+}
+
 func TestWalkPacnewDir_MissingRoot(t *testing.T) {
 	missing := filepath.Join(t.TempDir(), "does-not-exist")
 	if _, err := WalkPacnewDir(missing); err == nil {
@@ -137,19 +250,32 @@ func TestFindPacnewFiles_PrefersPacdiff(t *testing.T) {
 	}
 }
 
-func TestFindPacnewFiles_PacdiffError(t *testing.T) {
-	origExists, origRun := pacdiffExists, runPacdiff
+func TestFindPacnewFiles_PacdiffErrorFallsBackToWalk(t *testing.T) {
+	origExists, origRun, origRoot := pacdiffExists, runPacdiff, etcRoot
 	t.Cleanup(func() {
 		pacdiffExists = origExists
 		runPacdiff = origRun
+		etcRoot = origRoot
 	})
+
+	root := t.TempDir()
+	f := filepath.Join(root, "pacman.conf.pacnew")
+	if err := os.WriteFile(f, []byte("new"), 0o644); err != nil {
+		t.Fatal(err)
+	}
 
 	sentinel := errors.New("pacdiff failed")
 	pacdiffExists = func() bool { return true }
 	runPacdiff = func() ([]byte, error) { return nil, sentinel }
+	etcRoot = root
 
-	if _, err := FindPacnewFiles(); !errors.Is(err, sentinel) {
-		t.Fatalf("FindPacnewFiles() error = %v, want %v", err, sentinel)
+	got, err := FindPacnewFiles()
+	if err != nil {
+		t.Fatalf("pacdiff failure must fall back to walking %s, got error: %v", root, err)
+	}
+	want := []string{f}
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("FindPacnewFiles() = %v, want fallback walk result %v", got, want)
 	}
 }
 
