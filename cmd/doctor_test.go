@@ -147,3 +147,27 @@ func TestDoctorJSON_IncludesPacnewCheck(t *testing.T) {
 		})
 	}
 }
+
+func TestDoctor_QuietSurfacesPacnewWarning(t *testing.T) {
+	setupDoctorMocks(t)
+	quietFlag = true
+	ui.Quiet = true
+	doctorFindPacnew = func() ([]string, error) {
+		return []string{"/etc/pacman.conf.pacnew"}, nil
+	}
+	doctorChecksFunc = func() []doctorCheck {
+		return []doctorCheck{checkPacnew()}
+	}
+
+	var err error
+	out, errOut := captureBoth(func() { err = doctor(doctorCmd, nil) })
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if out != "" {
+		t.Errorf("expected stdout suppressed under --quiet, got %q", out)
+	}
+	if !strings.Contains(errOut, "pacnew") || !strings.Contains(errOut, "/etc/pacman.conf.pacnew") {
+		t.Errorf("expected pacnew warning on stderr under --quiet, got %q", errOut)
+	}
+}

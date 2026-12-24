@@ -3,12 +3,23 @@ package cmd
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
+	"os/exec"
 	"reflect"
 	"strings"
 	"testing"
 
 	"github.com/abhigyan-chatterjee/aurora/internal/ui"
 )
+
+func exitCodeErr(t *testing.T, code int) error {
+	t.Helper()
+	err := exec.Command("sh", "-c", fmt.Sprintf("exit %d", code)).Run()
+	if err == nil {
+		t.Fatalf("expected exit error for code %d", code)
+	}
+	return fmt.Errorf("command failed: %w", err)
+}
 
 func setupWhyMocks(t *testing.T) {
 	t.Helper()
@@ -202,7 +213,7 @@ func TestWhyOrphanProse(t *testing.T) {
 	whyRunPacmanQi = func(string) ([]byte, error) {
 		return []byte("Name            : oldlib\n" +
 			"Required By     : None\n" +
-			"Optional For    : emacs\n" +
+			"Optional For    : None\n" +
 			"Install Reason  : Installed as a dependency for another package\n"), nil
 	}
 	var err error
@@ -212,7 +223,6 @@ func TestWhyOrphanProse(t *testing.T) {
 	}
 	for _, want := range []string{
 		"oldlib was installed as a dependency, and nothing currently requires it (orphan).",
-		"Optional for: emacs.",
 		"Run 'aurora autoremove' to remove unneeded orphan dependencies.",
 	} {
 		if !strings.Contains(out, want) {
@@ -230,10 +240,34 @@ func TestWhyOrphanProse(t *testing.T) {
 	}
 }
 
+func TestWhyOptionalDependencyNotOrphan(t *testing.T) {
+	setupWhyMocks(t)
+	whyRunPacmanQi = func(string) ([]byte, error) {
+		return []byte("Name            : optlib\n" +
+			"Required By     : None\n" +
+			"Optional For    : foo\n" +
+			"Install Reason  : Installed as a dependency for another package\n"), nil
+	}
+	var err error
+	out := captureStdout(func() { err = why(whyCmd, []string{"optlib"}) })
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if strings.Contains(out, "(orphan)") {
+		t.Errorf("optional dependency must not be called an orphan, got: %s", out)
+	}
+	if !strings.Contains(out, "Optional for: foo.") {
+		t.Errorf("expected Optional for: foo., got: %s", out)
+	}
+	if !strings.Contains(out, "not considered an orphan by 'aurora autoremove'") {
+		t.Errorf("expected autoremove clarification, got: %s", out)
+	}
+}
+
 func TestWhyNotInstalledReturnsError(t *testing.T) {
 	setupWhyMocks(t)
 	whyRunPacmanQi = func(string) ([]byte, error) {
-		return nil, errors.New("exit status 1")
+		return nil, exitCodeErr(t, 1)
 	}
 	var err error
 	captureStdout(func() { err = why(whyCmd, []string{"nosuchpkg"}) })
@@ -248,6 +282,53 @@ func TestWhyNotInstalledReturnsError(t *testing.T) {
 	captureStdout(func() { err = why(whyCmd, []string{"git"}) })
 	if err == nil || !strings.Contains(err.Error(), "database locked") {
 		t.Errorf("generic failure should be wrapped, got: %v", err)
+	}
+
+	whyRunPacmanQi = func(string) ([]byte, error) { return nil, errors.New("exit status 1") }
+	captureStdout(func() { err = why(whyCmd, []string{"git"}) })
+	if err == nil || strings.Contains(err.Error(), "not installed") {
+		t.Errorf("string-only exit status 1 must not be treated as typed exit code 1, got: %v", err)
+	}
+}
+
+func TestWhyNotInstalledJSON(t *testing.T) {
+	setupWhyMocks(t)
+	jsonFlag = true
+	ui.JSONMode = true
+	whyRunPacmanQi = func(string) ([]byte, error) {
+		return nil, exitCodeErr(t, 1)
+	}
+	var err error
+	out := captureStdout(func() { err = why(whyCmd, []string{"nosuchpkg"}) })
+	var silent *silentExitError
+	if !errors.As(err, &silent) || silent.ExitCode() != 1 {
+		t.Fatalf("expected *silentExitError with code 1, got: %v", err)
+	}
+	var got whyJSON
+	if jerr := json.Unmarshal([]byte(out), &got); jerr != nil {
+		t.Fatalf("invalid JSON %q: %v", out, jerr)
+	}
+	want := whyJSON{
+		Package:     "nosuchpkg",
+		Installed:   false,
+		Reason:      "",
+		RequiredBy:  []string{},
+		OptionalFor: []string{},
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("JSON = %+v, want %+v", got, want)
+	}
+}
+
+func TestWhyIncompleteOutputReturnsError(t *testing.T) {
+	setupWhyMocks(t)
+	whyRunPacmanQi = func(string) ([]byte, error) {
+		return []byte("Nom : git\nRequis par : bash\n"), nil
+	}
+	var err error
+	captureStdout(func() { err = why(whyCmd, []string{"git"}) })
+	if err == nil || !strings.Contains(err.Error(), "install reason") {
+		t.Errorf("expected parse error for missing Install Reason, got: %v", err)
 	}
 }
 

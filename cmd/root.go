@@ -21,7 +21,7 @@ var (
 
 	// Version is the application version, overridable at build time via:
 	// -ldflags "-X github.com/abhigyan-chatterjee/aurora/cmd.Version=x.y.z"
-	Version = "0.6.0"
+	Version = "0.7.0"
 
 	// appConfig is the merged config file and flag state for this run.
 	appConfig = config.Default()
@@ -142,6 +142,17 @@ func flagChanged(cmd *cobra.Command, name string) bool {
 	return false
 }
 
+// shouldExitSilently reports whether err requests a silent exit with a specific
+// status code. Only *silentExitError qualifies; wrapped *exec.ExitError values
+// from subprocesses must still print their diagnostics.
+func shouldExitSilently(err error) (int, bool) {
+	var silent *silentExitError
+	if errors.As(err, &silent) {
+		return silent.ExitCode(), true
+	}
+	return 0, false
+}
+
 // Execute runs the CLI and returns the process exit code.
 func Execute() {
 	aur.SetVersion(Version)
@@ -151,9 +162,8 @@ func Execute() {
 	if err := rootCmd.Execute(); err != nil {
 		// A command may ask for a specific status: `outdated` exits 1 when
 		// updates exist, which is a result rather than a failure.
-		var coded interface{ ExitCode() int }
-		if errors.As(err, &coded) {
-			os.Exit(coded.ExitCode())
+		if code, ok := shouldExitSilently(err); ok {
+			os.Exit(code)
 		}
 		// Cobra is silenced so a failure is reported exactly once, here, in a
 		// consistent format. With SilenceErrors alone the message was simply

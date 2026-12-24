@@ -12,10 +12,10 @@ import (
 // Injectable runners so unit tests never need a live pacman or pactree.
 var (
 	whyRunPacmanQi = func(pkg string) ([]byte, error) {
-		return run.Output(run.QueryTimeout, "pacman", "-Qi", pkg)
+		return run.OutputC(run.QueryTimeout, "pacman", "-Qi", pkg)
 	}
 	whyRunPactree = func(pkg string) ([]byte, error) {
-		return run.Output(run.QueryTimeout, "pactree", "-r", "-d", "3", pkg)
+		return run.OutputC(run.QueryTimeout, "pactree", "-r", "-d", "3", pkg)
 	}
 	whyHasPactree = func() bool {
 		return run.Exists("pactree")
@@ -95,13 +95,28 @@ func why(cmd *cobra.Command, args []string) error {
 
 	out, err := whyRunPacmanQi(pkg)
 	if err != nil {
-		if run.IsExitCode(err, 1) || strings.Contains(err.Error(), "exit status 1") {
+		if run.IsExitCode(err, 1) {
+			if jsonFlag {
+				if emitErr := ui.EmitJSON(whyJSON{
+					Package:     pkg,
+					Installed:   false,
+					Reason:      "",
+					RequiredBy:  []string{},
+					OptionalFor: []string{},
+				}); emitErr != nil {
+					return emitErr
+				}
+				return &silentExitError{code: 1}
+			}
 			return fmt.Errorf("package %q is not installed", pkg)
 		}
 		return fmt.Errorf("could not query package %q with pacman -Qi: %w", pkg, err)
 	}
 
 	info := parsePacmanQi(string(out))
+	if strings.TrimSpace(info.InstallReason) == "" {
+		return fmt.Errorf("could not parse install reason from pacman -Qi output for %q", pkg)
+	}
 	if info.RequiredBy == nil {
 		info.RequiredBy = []string{}
 	}
@@ -130,13 +145,16 @@ func why(cmd *cobra.Command, args []string) error {
 		}
 
 	case info.dependency():
-		if len(info.RequiredBy) == 0 {
+		if len(info.RequiredBy) == 0 && len(info.OptionalFor) == 0 {
 			ui.Out("%s was installed as a dependency, and nothing currently requires it (orphan).\n", pkg)
-			if len(info.OptionalFor) > 0 {
-				ui.Out("Optional for: %s.\n", strings.Join(info.OptionalFor, ", "))
-			}
 			if !conciseFlag {
 				ui.Outln("Run 'aurora autoremove' to remove unneeded orphan dependencies.")
+			}
+		} else if len(info.RequiredBy) == 0 && len(info.OptionalFor) > 0 {
+			ui.Out("%s was installed as a dependency. Nothing strictly requires it, but it is optionally used by other installed packages.\n", pkg)
+			ui.Out("Optional for: %s.\n", strings.Join(info.OptionalFor, ", "))
+			if !conciseFlag {
+				ui.Outln("It is not considered an orphan by 'aurora autoremove'.")
 			}
 		} else {
 			ui.Out("%s was installed as a dependency. Required by: %s.\n", pkg, strings.Join(info.RequiredBy, ", "))

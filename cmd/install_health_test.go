@@ -2,6 +2,7 @@ package cmd
 
 import (
 	"bufio"
+	"errors"
 	"strings"
 	"testing"
 	"time"
@@ -15,9 +16,15 @@ func resetHealthGlobals(t *testing.T) {
 	t.Helper()
 	origNow := installNowFunc
 	origRecord := installRecordDevel
+	origBatch := installAURInfoBatchFunc
+	origRepo := installRepoMapFunc
+	origOrder := installResolveOrderFunc
 	t.Cleanup(func() {
 		installNowFunc = origNow
 		installRecordDevel = origRecord
+		installAURInfoBatchFunc = origBatch
+		installRepoMapFunc = origRepo
+		installResolveOrderFunc = origOrder
 		ui.Quiet = false
 		ui.JSONMode = false
 	})
@@ -115,6 +122,7 @@ func TestPrintInstallPlan_NilMetaDepNoWarnings(t *testing.T) {
 
 func TestBuildInstallPlan_AttachesAURMeta(t *testing.T) {
 	resetHealthGlobals(t)
+	appConfig.PreferBin = "never"
 	meta := &resolve.AURResult{Name: "foo", Version: "1.0", Maintainer: "alice", NumVotes: 5}
 	resolved := []*resolve.ResolvedPackage{
 		{Query: "foo", ChosenSource: resolve.SourceAUR, AURResult: meta},
@@ -158,4 +166,63 @@ func TestBuildInstallPlan_BinUpdatesAURMeta(t *testing.T) {
 	if aurPlan[0].AURMeta.Name != "foo-bin" || aurPlan[0].AURMeta.Version != "9.9" {
 		t.Errorf("AURMeta = %+v, want foo-bin 9.9", aurPlan[0].AURMeta)
 	}
+}
+
+func TestOrderAURInstallPlan_DepHealthChecks(t *testing.T) {
+	t.Run("attaches metadata and warns for orphaned dep", func(t *testing.T) {
+		resetHealthGlobals(t)
+		installRepoMapFunc = func() (map[string]string, error) { return map[string]string{}, nil }
+		installResolveOrderFunc = func(requested []string, isOfficial func(string) bool, workers int) ([]string, []error) {
+			return []string{"orphan-dep", "app"}, nil
+		}
+		var fetched []string
+		installAURInfoBatchFunc = func(names []string) ([]resolve.AURResult, error) {
+			fetched = append([]string{}, names...)
+			return []resolve.AURResult{{Name: "orphan-dep", Version: "1.0", Maintainer: "", NumVotes: 3}}, nil
+		}
+
+		plan := []installPlanItem{{
+			Name:    "app",
+			Source:  resolve.SourceAUR,
+			Version: "2.0",
+			AURMeta: &resolve.AURResult{Name: "app", Version: "2.0", Maintainer: "alice", NumVotes: 10},
+		}}
+		ordered := orderAURInstallPlan(plan)
+		if len(fetched) != 1 || fetched[0] != "orphan-dep" {
+			t.Fatalf("expected metadata fetch for [orphan-dep], got %v", fetched)
+		}
+		if len(ordered) != 2 || !ordered[0].IsDep || ordered[0].AURMeta == nil {
+			t.Fatalf("expected dep with attached AURMeta first, got %+v", ordered)
+		}
+		out := captureStdout(func() { printInstallPlan(nil, ordered) })
+		if !strings.Contains(out, "orphan-dep") || !strings.Contains(out, "no maintainer (orphaned)") {
+			t.Errorf("expected orphan warning for pulled-in dep, got: %s", out)
+		}
+	})
+
+	t.Run("lookup failure leaves dep silent", func(t *testing.T) {
+		resetHealthGlobals(t)
+		installRepoMapFunc = func() (map[string]string, error) { return map[string]string{}, nil }
+		installResolveOrderFunc = func(requested []string, isOfficial func(string) bool, workers int) ([]string, []error) {
+			return []string{"mystery-dep", "app"}, nil
+		}
+		installAURInfoBatchFunc = func(names []string) ([]resolve.AURResult, error) {
+			return nil, errors.New("rpc down")
+		}
+
+		plan := []installPlanItem{{
+			Name:    "app",
+			Source:  resolve.SourceAUR,
+			Version: "2.0",
+			AURMeta: &resolve.AURResult{Name: "app", Version: "2.0", Maintainer: "alice", NumVotes: 10},
+		}}
+		ordered := orderAURInstallPlan(plan)
+		if len(ordered) != 2 || ordered[0].AURMeta != nil {
+			t.Fatalf("expected nil AURMeta on lookup failure, got %+v", ordered)
+		}
+		out := captureStdout(func() { printInstallPlan(nil, ordered) })
+		if strings.Contains(out, "orphaned") || strings.Contains(out, "0 votes") {
+			t.Errorf("dep with failed lookup must stay silent, got: %s", out)
+		}
+	})
 }

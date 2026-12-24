@@ -3,6 +3,7 @@ package cmd
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"reflect"
 	"strings"
 	"testing"
@@ -220,5 +221,65 @@ func TestOwnsEmptyOutputIsError(t *testing.T) {
 	captureStdout(func() { err = owns(ownsCmd, []string{"/usr/bin/git"}) })
 	if err == nil {
 		t.Fatal("expected error on unexpected empty output with nil runner error")
+	}
+}
+
+func TestOwnsPacmanQoArgsAddsDoubleDash(t *testing.T) {
+	got := ownsPacmanQoArgs([]string{"-weird-file", "/usr/bin/git"})
+	want := []string{"-Qo", "--", "-weird-file", "/usr/bin/git"}
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("ownsPacmanQoArgs = %v, want %v", got, want)
+	}
+}
+
+func TestOwnsBatchesLargeArgLists(t *testing.T) {
+	setupOwnsMocks(t)
+	args := make([]string, ownsBatchSize+5)
+	for i := range args {
+		args[i] = fmt.Sprintf("/path/%d", i)
+	}
+
+	var batchSizes []int
+	calls := 0
+	ownsRunPacmanQo = func(batch []string) ([]byte, error) {
+		calls++
+		batchSizes = append(batchSizes, len(batch))
+		if calls == 1 {
+			return []byte("/path/0 is owned by pkg0 1.0-1\n"), errors.New("batch1 partial error")
+		}
+		return []byte("/path/64 is owned by pkg64 2.0-1\n"), errors.New("batch2 partial error")
+	}
+
+	var err error
+	out := captureStdout(func() { err = owns(ownsCmd, args) })
+	if calls != 2 {
+		t.Fatalf("expected 2 batches, got %d (sizes=%v)", calls, batchSizes)
+	}
+	if !reflect.DeepEqual(batchSizes, []int{ownsBatchSize, 5}) {
+		t.Errorf("batchSizes = %v, want [%d 5]", batchSizes, ownsBatchSize)
+	}
+	if !strings.Contains(out, "pkg0") || !strings.Contains(out, "pkg64") {
+		t.Errorf("expected entries from both batches, got: %s", out)
+	}
+	if err == nil || !strings.Contains(err.Error(), "batch1 partial error") || !strings.Contains(err.Error(), "batch2 partial error") {
+		t.Errorf("expected joined errors from all batches, got: %v", err)
+	}
+}
+
+func TestOwnsJSONTotalFailureEmitsEmptyArrayAndReturnsError(t *testing.T) {
+	setupOwnsMocks(t)
+	jsonFlag = true
+	ui.JSONMode = true
+	ownsRunPacmanQo = func(args []string) ([]byte, error) {
+		return nil, errors.New("exit status 1: No package owns /nope")
+	}
+
+	var err error
+	out := captureStdout(func() { err = owns(ownsCmd, []string{"/nope"}) })
+	if err == nil {
+		t.Fatal("expected non-zero error on total failure")
+	}
+	if strings.TrimSpace(out) != "[]" {
+		t.Errorf("expected [] on stdout in --json mode, got: %q", out)
 	}
 }

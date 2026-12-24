@@ -1,7 +1,10 @@
 package cmd
 
 import (
+	"errors"
+	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -29,6 +32,38 @@ func TestRootCmd_Flags(t *testing.T) {
 
 	if rootCmd.Version == "" || rootCmd.Version != Version {
 		t.Errorf("expected rootCmd.Version to match cmd.Version (%q), got %q", Version, rootCmd.Version)
+	}
+	if Version != "0.7.0" {
+		t.Errorf("expected default Version = %q, got %q", "0.7.0", Version)
+	}
+}
+
+func TestShouldExitSilently(t *testing.T) {
+	execErr := exec.Command("sh", "-c", "exit 7").Run()
+	if execErr == nil {
+		t.Fatal("expected non-nil *exec.ExitError")
+	}
+
+	cases := []struct {
+		name     string
+		err      error
+		wantCode int
+		wantOK   bool
+	}{
+		{"nil", nil, 0, false},
+		{"direct silentExitError", &silentExitError{code: 1}, 1, true},
+		{"wrapped silentExitError", fmt.Errorf("wrap: %w", &silentExitError{code: 2}), 2, true},
+		{"direct exec.ExitError", execErr, 0, false},
+		{"wrapped exec.ExitError", fmt.Errorf("subprocess failed: %w", execErr), 0, false},
+		{"generic error", errors.New("boom"), 0, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			code, ok := shouldExitSilently(tc.err)
+			if ok != tc.wantOK || code != tc.wantCode {
+				t.Errorf("shouldExitSilently(%v) = (%d, %v), want (%d, %v)", tc.err, code, ok, tc.wantCode, tc.wantOK)
+			}
+		})
 	}
 }
 

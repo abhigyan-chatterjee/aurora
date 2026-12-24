@@ -1,4 +1,4 @@
-# Aurora v0.6 🎉
+# Aurora v0.7 🎉
 
 **Aurora** is a package workflow assistant for Arch-based Linux that combines the raw AUR power of **Paru** with the memorable simplicity of **apt**. It prioritizes official Arch repositories over the AUR, explains every operation in plain English, and keeps your system safe and clean.
 
@@ -236,6 +236,7 @@ aurora remove neovim
 - **PKGBUILD parsing is not a shell.** It reads declarations, not expressions: a `pkgver` computed at build time shows as the literal text. Braces inside an unquoted here-document whose body is unbalanced can end a function body early.
 - **`list --upgradable` depends on `checkupdates`** (pacman-contrib) for repository upgrades. Without it Aurora says so instead of reporting a false all-clear.
 - **A `-bin` package is a different package.** It has its own maintainer, its own version and its own trust story, and it may lag upstream or carry patches. Aurora shows you the name and asks; it does not compare the two versions or vouch for the binary.
+- **`--devel` tracks the primary floating git source.** Only the first floating `git+...` source in a PKGBUILD is checked for new commits, and initial baselines are recorded on the first non-dry-run `--devel` check (so `--dry-run` never mutates `devel.json`).
 
 ---
 

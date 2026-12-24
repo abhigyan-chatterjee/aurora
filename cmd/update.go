@@ -34,11 +34,11 @@ var (
 var (
 	updateCollectFunc      = updates.CollectWithOptions
 	updateCheckNewsFunc    = news.CheckUnread
-	updateWriteNewsFunc    = news.WriteLastSeen
+	updateWriteNewsFunc    = news.AdvanceLastSeen
 	updateSystemUpdateFunc = pacman.SystemUpdate
 	updateInstallAURFunc   = aur.InstallAUR
 	updateFindPacnewFunc   = pacman.FindPacnewFiles
-	updateRecordDevelFunc  = devel.RecordInstalled
+	updateRecordDevelFunc  = devel.RecordInstalledWithFallback
 	updateNowFunc          = time.Now
 	updateStdin            io.Reader
 )
@@ -51,7 +51,12 @@ func update(cmd *cobra.Command, args []string) error {
 	reader := bufio.NewReader(in)
 
 	checkNews := appConfig.CheckNews && !updateNoNewsFlag
-	checkDevel := updateDevelFlag || appConfig.Devel
+	checkDevel := appConfig.Devel
+	if cmd != nil && flagChanged(cmd, "devel") {
+		checkDevel = updateDevelFlag
+	} else if cmd == nil && updateDevelFlag {
+		checkDevel = true
+	}
 	now := updateNowFunc()
 
 	ui.Outln("Checking for updates...")
@@ -68,6 +73,7 @@ func update(cmd *cobra.Command, args []string) error {
 		report = updateCollectFunc(updates.Options{
 			Parallelism: appConfig.Parallelism,
 			Devel:       checkDevel,
+			DryRun:      updateDryRunFlag,
 		})
 	}()
 	if checkNews {
@@ -85,7 +91,7 @@ func update(cmd *cobra.Command, args []string) error {
 	if checkNews && newsErr != nil {
 		ui.Warn("could not check Arch Linux news: %v", newsErr)
 	}
-	if len(report.DevelBaselines) > 0 {
+	if len(report.DevelBaselines) > 0 && !conciseFlag {
 		ui.Out("Note: recorded initial git baseline for %s (future --devel runs will check for new commits).\n", strings.Join(report.DevelBaselines, ", "))
 	}
 
@@ -96,17 +102,22 @@ func update(cmd *cobra.Command, args []string) error {
 	// approves is the order that will run.
 	aurPlan := make([]installPlanItem, 0, len(aurEntries))
 	for _, e := range aurEntries {
-		meta := resolve.AURResult{
-			Name:       e.Name,
-			Maintainer: e.Maintainer,
-			OutOfDate:  e.OutOfDateSince,
+		item := installPlanItem{
+			Name:              e.Name,
+			Source:            resolve.SourceAUR,
+			Version:           e.Candidate,
+			IsDevelUpgrade:    e.IsDevelUpgrade,
+			DevelCandidateSHA: e.DevelCandidateSHA,
 		}
-		aurPlan = append(aurPlan, installPlanItem{
-			Name:    e.Name,
-			Source:  resolve.SourceAUR,
-			Version: e.Candidate,
-			AURMeta: &meta,
-		})
+		if e.HasAURMeta {
+			meta := resolve.AURResult{
+				Name:       e.Name,
+				Maintainer: e.Maintainer,
+				OutOfDate:  e.OutOfDateSince,
+			}
+			item.AURMeta = &meta
+		}
+		aurPlan = append(aurPlan, item)
 	}
 	if len(aurPlan) > 0 && !updateNoDepsFlag && appConfig.AURDeps {
 		aurPlan = orderAURInstallPlan(aurPlan)
@@ -176,13 +187,37 @@ func update(cmd *cobra.Command, args []string) error {
 	ui.Outln("System upgrade complete.")
 
 	// Only now has the user acted on the news, so it is safe to advance the
-	// last-seen marker. WriteLastSeen(time.Time{}) defaults to now.
+	// last-seen marker monotonically.
 	if checkNews && newsErr == nil {
-		if err := updateWriteNewsFunc(latestNews); err != nil {
+		if err := updateWriteNewsFunc(latestNews, now); err != nil {
 			ui.Warn("could not write last-seen news state: %v", err)
 		}
 	}
 
+	var buildErrs []error
+	if len(aurPlan) > 0 {
+		ui.Outln("\n--- Upgrading AUR Packages ---")
+		for _, item := range aurPlan {
+			ui.Out("\nUpdating %s...\n", item.Name)
+			err := updateInstallAURFunc(item.Name, aur.BuildOptions{
+				Diff:           updateDiffFlag || appConfig.PKGBUILDDiff,
+				ForceReinstall: item.IsDevelUpgrade,
+			})
+			if err != nil {
+				buildErrs = append(buildErrs, fmt.Errorf("updating %s: %w", item.Name, err))
+				continue
+			}
+			if devel.IsDevelPackage(item.Name) {
+				if derr := updateRecordDevelFunc(item.Name, item.DevelCandidateSHA); derr != nil && checkDevel {
+					ui.Warn("could not record -git revision for %s: %v", item.Name, derr)
+				}
+			}
+		}
+	}
+
+	// Scan after both the system upgrade and any AUR rebuilds so config files
+	// dropped by either transaction are caught, even if an AUR build failed.
+	// Use ui.Warn so --quiet cannot hide actionable config drift notices.
 	afterPacnew, pacnewAfterErr := updateFindPacnewFunc()
 	if pacnewAfterErr != nil {
 		ui.Warn("could not check for .pacnew/.pacsave files: %v", pacnewAfterErr)
@@ -195,38 +230,17 @@ func update(cmd *cobra.Command, args []string) error {
 		for _, p := range newlyCreated {
 			newSet[p] = struct{}{}
 		}
-		ui.Out("\n%d .pacnew/.pacsave file(s) need review:\n", len(afterPacnew))
+		ui.Warn("%d .pacnew/.pacsave file(s) need review:", len(afterPacnew))
 		for _, p := range afterPacnew {
 			if _, isNew := newSet[p]; isNew {
-				ui.Out("  [new] %s\n", p)
+				ui.Warn("  [new] %s", p)
 			} else {
-				ui.Out("  %s\n", p)
+				ui.Warn("  %s", p)
 			}
 		}
-		ui.Out("Review them with 'pacdiff' or diff against the active config.\n")
+		ui.Warn("Review them with 'pacdiff' or diff against the active config.")
 	}
 
-	if len(aurPlan) == 0 {
-		return nil
-	}
-
-	ui.Outln("\n--- Upgrading AUR Packages ---")
-	var buildErrs []error
-	for _, item := range aurPlan {
-		ui.Out("\nUpdating %s...\n", item.Name)
-		err := updateInstallAURFunc(item.Name, aur.BuildOptions{
-			Diff: updateDiffFlag || appConfig.PKGBUILDDiff,
-		})
-		if err != nil {
-			buildErrs = append(buildErrs, fmt.Errorf("updating %s: %w", item.Name, err))
-			continue
-		}
-		if devel.IsDevelPackage(item.Name) {
-			if derr := updateRecordDevelFunc(item.Name); derr != nil {
-				ui.Warn("could not record -git revision for %s: %v", item.Name, derr)
-			}
-		}
-	}
 	return errors.Join(buildErrs...)
 }
 

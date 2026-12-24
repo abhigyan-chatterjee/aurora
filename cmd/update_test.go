@@ -45,6 +45,7 @@ type updateRig struct {
 
 	writeCalled bool
 	writeArg    time.Time
+	writeNow    time.Time
 	writeErr    error
 
 	systemCalled bool
@@ -56,8 +57,11 @@ type updateRig struct {
 	pacnewAfterErr  error
 	pacnewCalls     int
 
-	installNames []string
-	recordNames  []string
+	installNames    []string
+	installOpts     []aur.BuildOptions
+	recordNames     []string
+	recordFallbacks []string
+	events          []string
 }
 
 var fixedNow = time.Date(2026, 1, 15, 12, 0, 0, 0, time.UTC)
@@ -68,11 +72,11 @@ func setupUpdateRig(t *testing.T, report updates.Report) *updateRig {
 	orig := struct {
 		collect    func(updates.Options) updates.Report
 		checkNews  func(time.Time) ([]news.Item, time.Time, error)
-		writeNews  func(time.Time) error
+		writeNews  func(time.Time, time.Time) error
 		system     func(bool) error
 		install    func(string, aur.BuildOptions) error
 		findPacnew func() ([]string, error)
-		record     func(string) error
+		record     func(string, string) error
 		now        func() time.Time
 		stdin      io.Reader
 	}{
@@ -81,9 +85,10 @@ func setupUpdateRig(t *testing.T, report updates.Report) *updateRig {
 		record: updateRecordDevelFunc, now: updateNowFunc, stdin: updateStdin,
 	}
 	origCfg := appConfig
-	origFlags := struct{ dry, diff, noDeps, noNews, devel, yes bool }{
-		updateDryRunFlag, updateDiffFlag, updateNoDepsFlag, updateNoNewsFlag, updateDevelFlag, yesFlag,
+	origFlags := struct{ dry, diff, noDeps, noNews, devel, yes, concise bool }{
+		updateDryRunFlag, updateDiffFlag, updateNoDepsFlag, updateNoNewsFlag, updateDevelFlag, yesFlag, conciseFlag,
 	}
+	origDevelChanged := updateCmd.Flags().Lookup("devel").Changed
 	origQuiet, origJSON := ui.Quiet, ui.JSONMode
 	t.Cleanup(func() {
 		updateCollectFunc = orig.collect
@@ -96,8 +101,9 @@ func setupUpdateRig(t *testing.T, report updates.Report) *updateRig {
 		updateNowFunc = orig.now
 		updateStdin = orig.stdin
 		appConfig = origCfg
-		updateDryRunFlag, updateDiffFlag, updateNoDepsFlag, updateNoNewsFlag, updateDevelFlag, yesFlag =
-			origFlags.dry, origFlags.diff, origFlags.noDeps, origFlags.noNews, origFlags.devel, origFlags.yes
+		updateDryRunFlag, updateDiffFlag, updateNoDepsFlag, updateNoNewsFlag, updateDevelFlag, yesFlag, conciseFlag =
+			origFlags.dry, origFlags.diff, origFlags.noDeps, origFlags.noNews, origFlags.devel, origFlags.yes, origFlags.concise
+		updateCmd.Flags().Lookup("devel").Changed = origDevelChanged
 		ui.Quiet, ui.JSONMode = origQuiet, origJSON
 	})
 
@@ -106,7 +112,9 @@ func setupUpdateRig(t *testing.T, report updates.Report) *updateRig {
 	updateNoDepsFlag = true
 	updateNoNewsFlag = false
 	updateDevelFlag = false
+	updateCmd.Flags().Lookup("devel").Changed = false
 	yesFlag = false
+	conciseFlag = false
 	ui.Quiet = false
 	ui.JSONMode = false
 	appConfig = config.Default()
@@ -125,28 +133,35 @@ func setupUpdateRig(t *testing.T, report updates.Report) *updateRig {
 		rig.newsNow = now
 		return rig.newsItems, rig.newsLatest, rig.newsErr
 	}
-	updateWriteNewsFunc = func(tt time.Time) error {
+	updateWriteNewsFunc = func(tt, now time.Time) error {
 		rig.writeCalled = true
 		rig.writeArg = tt
+		rig.writeNow = now
 		return rig.writeErr
 	}
 	updateSystemUpdateFunc = func(interactive bool) error {
 		rig.systemCalled = true
+		rig.events = append(rig.events, "system")
 		return rig.systemErr
 	}
 	updateInstallAURFunc = func(name string, opts aur.BuildOptions) error {
 		rig.installNames = append(rig.installNames, name)
+		rig.installOpts = append(rig.installOpts, opts)
+		rig.events = append(rig.events, "aur:"+name)
 		return nil
 	}
 	updateFindPacnewFunc = func() ([]string, error) {
 		rig.pacnewCalls++
 		if rig.pacnewCalls == 1 {
+			rig.events = append(rig.events, "pacnew:before")
 			return rig.pacnewBefore, rig.pacnewBeforeErr
 		}
+		rig.events = append(rig.events, "pacnew:after")
 		return rig.pacnewAfter, rig.pacnewAfterErr
 	}
-	updateRecordDevelFunc = func(name string) error {
+	updateRecordDevelFunc = func(name, fallbackSHA string) error {
 		rig.recordNames = append(rig.recordNames, name)
+		rig.recordFallbacks = append(rig.recordFallbacks, fallbackSHA)
 		return nil
 	}
 	return rig
@@ -278,6 +293,9 @@ func TestUpdate_SuccessfulSystemWritesNews(t *testing.T) {
 	if !rig.writeArg.Equal(rig.newsLatest) {
 		t.Errorf("writeNews arg = %v, want latestNews %v", rig.writeArg, rig.newsLatest)
 	}
+	if !rig.writeNow.Equal(fixedNow) {
+		t.Errorf("writeNews now = %v, want fixedNow %v", rig.writeNow, fixedNow)
+	}
 }
 
 func TestUpdate_NewsErrorFailsOpen(t *testing.T) {
@@ -343,7 +361,7 @@ func TestUpdate_Step2HealthWarningsNoLowVotes(t *testing.T) {
 	report := baseReport()
 	report.Entries = []updates.Entry{{
 		Name: "badpkg", Current: "1.0", Candidate: "2.0", Kind: updates.KindAUR,
-		Maintainer: "", OutOfDate: true, OutOfDateSince: time.Date(2025, 12, 1, 0, 0, 0, 0, time.UTC).Unix(),
+		HasAURMeta: true, Maintainer: "", OutOfDate: true, OutOfDateSince: time.Date(2025, 12, 1, 0, 0, 0, 0, time.UTC).Unix(),
 	}}
 	rig := setupUpdateRig(t, report)
 	_ = rig
@@ -363,6 +381,26 @@ func TestUpdate_Step2HealthWarningsNoLowVotes(t *testing.T) {
 	}
 	if strings.Contains(combined, "0 votes") {
 		t.Errorf("update must NOT show 0-votes warning, got: %s", combined)
+	}
+}
+
+func TestUpdate_NoMetaEntryNoFalseOrphanWarning(t *testing.T) {
+	report := baseReport()
+	report.Entries = []updates.Entry{{
+		Name: "local-git", Current: "git:aaaaaaa", Candidate: "git:bbbbbbb", Kind: updates.KindAUR,
+		HasAURMeta: false, Maintainer: "",
+	}}
+	setupUpdateRig(t, report)
+	updateDryRunFlag = true
+
+	var err error
+	out, errOut := captureBoth(func() { err = update(updateCmd, nil) })
+	combined := out + errOut
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if strings.Contains(combined, "orphaned") || strings.Contains(combined, "no maintainer") {
+		t.Errorf("entry with HasAURMeta=false must not produce false orphan warning, got: %s", combined)
 	}
 }
 
@@ -394,10 +432,13 @@ func TestUpdate_DevelWiring(t *testing.T) {
 		report := baseReport()
 		report.Entries = []updates.Entry{{
 			Name: "foo-git", Current: "git:aaaaaaa", Candidate: "git:bbbbbbb", Kind: updates.KindAUR,
+			IsDevelUpgrade: true, DevelCandidateSHA: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
 		}}
 		report.DevelBaselines = []string{"bar-git"}
 		rig := setupUpdateRig(t, report)
-		updateDevelFlag = true
+		if err := updateCmd.Flags().Set("devel", "true"); err != nil {
+			t.Fatalf("setting --devel flag: %v", err)
+		}
 		updateStdin = strings.NewReader("y\n")
 
 		var err error
@@ -409,14 +450,14 @@ func TestUpdate_DevelWiring(t *testing.T) {
 		if !rig.gotOpts.Devel {
 			t.Errorf("--devel must pass Devel:true to CollectWithOptions, got %+v", rig.gotOpts)
 		}
-		found := false
-		for _, n := range rig.recordNames {
-			if n == "foo-git" {
-				found = true
-			}
+		if len(rig.installOpts) != 1 || !rig.installOpts[0].ForceReinstall {
+			t.Errorf("IsDevelUpgrade must pass ForceReinstall:true, got %+v", rig.installOpts)
 		}
-		if !found {
-			t.Errorf("expected RecordInstalled for foo-git, got %v", rig.recordNames)
+		if len(rig.recordNames) != 1 || rig.recordNames[0] != "foo-git" {
+			t.Errorf("expected RecordInstalledWithFallback for foo-git, got %v", rig.recordNames)
+		}
+		if len(rig.recordFallbacks) != 1 || rig.recordFallbacks[0] != "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb" {
+			t.Errorf("expected candidate SHA fallback, got %v", rig.recordFallbacks)
 		}
 		if !strings.Contains(combined, "bar-git") {
 			t.Errorf("expected baseline note mentioning bar-git, got: %s", combined)
@@ -426,6 +467,7 @@ func TestUpdate_DevelWiring(t *testing.T) {
 		report := baseReport()
 		report.Entries = []updates.Entry{{
 			Name: "foo-git", Current: "git:aaaaaaa", Candidate: "git:bbbbbbb", Kind: updates.KindAUR,
+			IsDevelUpgrade: true, DevelCandidateSHA: "cccccccccccccccccccccccccccccccccccccccc",
 		}}
 		rig := setupUpdateRig(t, report)
 		appConfig.Devel = true
@@ -439,14 +481,89 @@ func TestUpdate_DevelWiring(t *testing.T) {
 		if !rig.gotOpts.Devel {
 			t.Errorf("appConfig.Devel=true must pass Devel:true, got %+v", rig.gotOpts)
 		}
-		found := false
-		for _, n := range rig.recordNames {
-			if n == "foo-git" {
-				found = true
-			}
-		}
-		if !found {
-			t.Errorf("expected RecordInstalled for foo-git, got %v", rig.recordNames)
+		if len(rig.recordNames) != 1 || rig.recordNames[0] != "foo-git" {
+			t.Errorf("expected RecordInstalledWithFallback for foo-git, got %v", rig.recordNames)
 		}
 	})
+	t.Run("explicit false overrides config", func(t *testing.T) {
+		rig := setupUpdateRig(t, baseReport())
+		appConfig.Devel = true
+		if err := updateCmd.Flags().Set("devel", "false"); err != nil {
+			t.Fatalf("setting --devel=false: %v", err)
+		}
+		updateDryRunFlag = true
+
+		var err error
+		captureBoth(func() { err = update(updateCmd, nil) })
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if rig.gotOpts.Devel {
+			t.Errorf("--devel=false must override appConfig.Devel=true, got %+v", rig.gotOpts)
+		}
+	})
+}
+
+func TestUpdate_DryRunPassesDryRunOption(t *testing.T) {
+	rig := setupUpdateRig(t, baseReport())
+	updateDryRunFlag = true
+
+	var err error
+	captureBoth(func() { err = update(updateCmd, nil) })
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if !rig.gotOpts.DryRun {
+		t.Errorf("--dry-run must pass DryRun:true in updates.Options, got %+v", rig.gotOpts)
+	}
+}
+
+func TestUpdate_PacnewRunsAfterAURAndSurvivesQuiet(t *testing.T) {
+	report := baseReport()
+	report.Entries = []updates.Entry{{
+		Name: "aur-pkg", Current: "1.0", Candidate: "2.0", Kind: updates.KindAUR, HasAURMeta: true, Maintainer: "alice",
+	}}
+	rig := setupUpdateRig(t, report)
+	rig.pacnewBefore = []string{"/etc/old.pacnew"}
+	rig.pacnewAfter = []string{"/etc/old.pacnew", "/etc/aur.pacnew"}
+	ui.Quiet = true
+	updateStdin = strings.NewReader("y\n")
+
+	var err error
+	_, errOut := captureBoth(func() { err = update(updateCmd, nil) })
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	pacnewIdx, aurIdx := -1, -1
+	for i, ev := range rig.events {
+		if ev == "aur:aur-pkg" {
+			aurIdx = i
+		}
+		if ev == "pacnew:after" {
+			pacnewIdx = i
+		}
+	}
+	if aurIdx < 0 || pacnewIdx < 0 || pacnewIdx < aurIdx {
+		t.Fatalf("expected pacnew:after after aur:aur-pkg, got events: %v", rig.events)
+	}
+	if !strings.Contains(errOut, "/etc/aur.pacnew") || !strings.Contains(errOut, "[new]") {
+		t.Errorf("expected pacnew notice on stderr under --quiet, got stderr=%q", errOut)
+	}
+}
+
+func TestUpdate_ConciseSuppressesDevelBaselineNote(t *testing.T) {
+	report := baseReport()
+	report.DevelBaselines = []string{"bar-git"}
+	setupUpdateRig(t, report)
+	conciseFlag = true
+	updateDryRunFlag = true
+
+	var err error
+	out, errOut := captureBoth(func() { err = update(updateCmd, nil) })
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if strings.Contains(out+errOut, "recorded initial git baseline") {
+		t.Errorf("--concise must suppress devel baseline note, got: %s", out+errOut)
+	}
 }

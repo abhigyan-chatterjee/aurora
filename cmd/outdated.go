@@ -27,15 +27,33 @@ var (
 	outdatedCollectFunc = updates.CollectWithOptions
 )
 
+type outdatedEntryJSON struct {
+	listEntryJSON
+	Maintainer     string `json:"maintainer,omitempty"`
+	Orphaned       bool   `json:"orphaned,omitempty"`
+	OutOfDate      bool   `json:"out_of_date,omitempty"`
+	OutOfDateSince int64  `json:"out_of_date_since,omitempty"`
+}
+
 func outdated(cmd *cobra.Command, args []string) error {
+	checkDevel := appConfig.Devel
+	if cmd != nil && flagChanged(cmd, "devel") {
+		checkDevel = outdatedDevelFlag
+	} else if cmd == nil && outdatedDevelFlag {
+		checkDevel = true
+	}
+	if outdatedReposFlag {
+		checkDevel = false
+	}
+
 	report := outdatedCollectFunc(updates.Options{
 		Parallelism: appConfig.Parallelism,
-		Devel:       outdatedDevelFlag || appConfig.Devel,
+		Devel:       checkDevel,
 	})
 	for _, w := range report.Warnings {
 		ui.Warn("%v", w)
 	}
-	if len(report.DevelBaselines) > 0 && !jsonFlag {
+	if len(report.DevelBaselines) > 0 && !jsonFlag && !conciseFlag {
 		ui.Out("Note: recorded initial git baseline for %s (future --devel runs will check for new commits).\n", strings.Join(report.DevelBaselines, ", "))
 	}
 
@@ -48,20 +66,26 @@ func outdated(cmd *cobra.Command, args []string) error {
 	}
 
 	if jsonFlag {
-		list := make([]listEntryJSON, 0, len(entries))
+		list := make([]outdatedEntryJSON, 0, len(entries))
 		for _, e := range entries {
-			list = append(list, listEntryJSON{
-				Name:    e.Name,
-				Version: e.Current,
-				Source:  e.SourceLabel(),
-				Detail:  e.Candidate,
+			list = append(list, outdatedEntryJSON{
+				listEntryJSON: listEntryJSON{
+					Name:    e.Name,
+					Version: e.Current,
+					Source:  e.SourceLabel(),
+					Detail:  e.Candidate,
+				},
+				Maintainer:     e.Maintainer,
+				Orphaned:       e.Kind == updates.KindAUR && e.HasAURMeta && strings.TrimSpace(e.Maintainer) == "",
+				OutOfDate:      e.OutOfDate,
+				OutOfDateSince: e.OutOfDateSince,
 			})
 		}
 		payload := struct {
-			Updates               []listEntryJSON `json:"updates"`
-			Count                 int             `json:"count"`
-			AURCheckFailed        bool            `json:"aur_check_failed"`
-			CheckupdatesAvailable bool            `json:"checkupdates_available"`
+			Updates               []outdatedEntryJSON `json:"updates"`
+			Count                 int                 `json:"count"`
+			AURCheckFailed        bool                `json:"aur_check_failed"`
+			CheckupdatesAvailable bool                `json:"checkupdates_available"`
 		}{
 			Updates:               list,
 			Count:                 len(entries),

@@ -87,6 +87,13 @@ func doctor(cmd *cobra.Command, args []string) error {
 	for _, c := range checks {
 		ui.Out("  [%s] %-22s %s\n", doctorMarker(c.Status), c.Name, c.Detail)
 	}
+	if quietFlag {
+		for _, c := range checks {
+			if c.Status == statusWarn || c.Status == statusFail {
+				ui.Warn("%s: %s", c.Name, c.Detail)
+			}
+		}
+	}
 
 	ui.Outln("")
 	switch {

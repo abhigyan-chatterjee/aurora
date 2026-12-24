@@ -19,8 +19,11 @@ import (
 )
 
 var (
-	installNowFunc     = time.Now
-	installRecordDevel = devel.RecordInstalled
+	installNowFunc          = time.Now
+	installRecordDevel      = devel.RecordInstalled
+	installAURInfoBatchFunc = aur.GetAURInfoBatch
+	installRepoMapFunc      = pacman.RepoMap
+	installResolveOrderFunc = aur.ResolveBuildOrder
 )
 
 var (
@@ -39,6 +42,12 @@ type installPlanItem struct {
 	Repo    string
 	IsDep   bool
 	Version string
+	// IsDevelUpgrade marks an upgrade detected from an upstream git SHA change
+	// rather than a version-string change, so makepkg omits --needed.
+	IsDevelUpgrade bool
+	// DevelCandidateSHA is the pre-build upstream SHA observed for a devel
+	// upgrade, passed as a fallback when recording the built SHA.
+	DevelCandidateSHA string
 	// AURMeta is the resolved AUR metadata for this item, or nil when the
 	// item was pulled in as a dependency without RPC metadata. Nil avoids
 	// false-positive orphan/0-vote warnings on dependencies.
@@ -113,7 +122,7 @@ func install(cmd *cobra.Command, args []string) error {
 		switch {
 		case err == nil:
 			if devel.IsDevelPackage(item.Name) {
-				if derr := installRecordDevel(item.Name); derr != nil {
+				if derr := installRecordDevel(item.Name); derr != nil && appConfig.Devel {
 					ui.Warn("could not record -git revision for %s: %v", item.Name, derr)
 				}
 			}
@@ -159,7 +168,7 @@ func orderAURInstallPlan(plan []installPlanItem) []installPlanItem {
 		byName[item.Name] = item
 	}
 
-	repoMap, err := pacman.RepoMap()
+	repoMap, err := installRepoMapFunc()
 	if err != nil {
 		ui.Warn("could not read the repository list, installing without dependency ordering: %v", err)
 		return plan
@@ -169,7 +178,7 @@ func orderAURInstallPlan(plan []installPlanItem) []installPlanItem {
 		return exists
 	}
 
-	order, warnings := aur.ResolveBuildOrder(requested, isOfficial, appConfig.Parallelism)
+	order, warnings := installResolveOrderFunc(requested, isOfficial, appConfig.Parallelism)
 	for _, w := range warnings {
 		// Dependency-resolution notes are context, not problems: most are
 		// virtual provides that pacman settles itself.
@@ -177,6 +186,23 @@ func orderAURInstallPlan(plan []installPlanItem) []installPlanItem {
 	}
 	if len(order) == 0 {
 		return plan
+	}
+
+	var depNames []string
+	for _, name := range order {
+		if _, ok := byName[name]; !ok {
+			depNames = append(depNames, name)
+		}
+	}
+
+	depMeta := make(map[string]resolve.AURResult, len(depNames))
+	if len(depNames) > 0 && installAURInfoBatchFunc != nil {
+		// Fail-open: missing or failed metadata lookups leave AURMeta nil.
+		if results, err := installAURInfoBatchFunc(depNames); err == nil {
+			for _, r := range results {
+				depMeta[r.Name] = r
+			}
+		}
 	}
 
 	ordered := make([]installPlanItem, 0, len(order))
@@ -187,11 +213,16 @@ func orderAURInstallPlan(plan []installPlanItem) []installPlanItem {
 			ordered = append(ordered, item)
 			continue
 		}
-		ordered = append(ordered, installPlanItem{
+		item := installPlanItem{
 			Name:   name,
 			Source: resolve.SourceAUR,
 			IsDep:  true,
-		})
+		}
+		if meta, ok := depMeta[name]; ok {
+			metaCopy := meta
+			item.AURMeta = &metaCopy
+		}
+		ordered = append(ordered, item)
 	}
 	return ordered
 }

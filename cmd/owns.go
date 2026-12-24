@@ -1,6 +1,7 @@
 package cmd
 
 import (
+	"errors"
 	"fmt"
 	"strings"
 
@@ -9,9 +10,17 @@ import (
 	"github.com/spf13/cobra"
 )
 
+// ownsBatchSize limits how many targets are passed to a single `pacman -Qo`
+// invocation so pacman's 8-bit exit status cannot wrap to 0 when 256+ fail.
+const ownsBatchSize = 64
+
+func ownsPacmanQoArgs(args []string) []string {
+	return append([]string{"-Qo", "--"}, args...)
+}
+
 // ownsRunPacmanQo is injectable so unit tests never need a live pacman.
 var ownsRunPacmanQo = func(args []string) ([]byte, error) {
-	return run.Output(run.QueryTimeout, "pacman", append([]string{"-Qo"}, args...)...)
+	return run.OutputC(run.QueryTimeout, "pacman", ownsPacmanQoArgs(args)...)
 }
 
 // ownedEntry is one parsed `pacman -Qo` line and the --json shape for `aurora owns`.
@@ -58,18 +67,25 @@ func owns(cmd *cobra.Command, args []string) error {
 
 	// Pass args straight through: pacman -Qo resolves bare command names
 	// against $PATH itself, so they must not be rejected or pre-statted here.
-	out, err := ownsRunPacmanQo(args)
-	// Parse any owned lines even when err != nil (partial results).
-	entries := parsePacmanQo(string(out))
-	if entries == nil {
-		entries = []ownedEntry{}
+	entries := []ownedEntry{}
+	var batchErrs []error
+	for i := 0; i < len(args); i += ownsBatchSize {
+		end := i + ownsBatchSize
+		if end > len(args) {
+			end = len(args)
+		}
+		out, batchErr := ownsRunPacmanQo(args[i:end])
+		// Parse any owned lines even when err != nil (partial results).
+		entries = append(entries, parsePacmanQo(string(out))...)
+		if batchErr != nil {
+			batchErrs = append(batchErrs, batchErr)
+		}
 	}
+	err := errors.Join(batchErrs...)
 
 	if jsonFlag {
-		if len(entries) > 0 || err == nil {
-			if emitErr := ui.EmitJSON(entries); emitErr != nil {
-				return emitErr
-			}
+		if emitErr := ui.EmitJSON(entries); emitErr != nil {
+			return emitErr
 		}
 		if err != nil {
 			return err
