@@ -39,6 +39,7 @@ var (
 	updateInstallAURFunc   = aur.InstallAUR
 	updateFindPacnewFunc   = pacman.FindPacnewFiles
 	updateRecordDevelFunc  = devel.RecordInstalledWithFallback
+	updateBuildDateFunc    = pacman.InstalledBuildDate
 	updateNowFunc          = time.Now
 	updateStdin            io.Reader
 )
@@ -199,6 +200,19 @@ func update(cmd *cobra.Command, args []string) error {
 		ui.Outln("\n--- Upgrading AUR Packages ---")
 		for _, item := range aurPlan {
 			ui.Out("\nUpdating %s...\n", item.Name)
+			// Devel recording is gated on the --devel/config toggle: when it
+			// is off, update performs zero devel state work for this package.
+			trackDevel := checkDevel && devel.IsDevelPackage(item.Name)
+			// A devel upgrade passes ForceReinstall (makepkg --force), which
+			// guarantees the rebuild is installed, so no build-date check is
+			// needed. A normal vercmp upgrade of a -git package builds with
+			// --needed, which can skip installing a same-version package, so
+			// the build date is compared before and after the build.
+			var beforeDate string
+			var beforeErr error
+			if trackDevel && !item.IsDevelUpgrade {
+				beforeDate, beforeErr = updateBuildDateFunc(item.Name)
+			}
 			err := updateInstallAURFunc(item.Name, aur.BuildOptions{
 				Diff:           updateDiffFlag || appConfig.PKGBUILDDiff,
 				ForceReinstall: item.IsDevelUpgrade,
@@ -207,8 +221,18 @@ func update(cmd *cobra.Command, args []string) error {
 				buildErrs = append(buildErrs, fmt.Errorf("updating %s: %w", item.Name, err))
 				continue
 			}
-			if devel.IsDevelPackage(item.Name) {
-				if derr := updateRecordDevelFunc(item.Name, item.DevelCandidateSHA); derr != nil && checkDevel {
+			if !trackDevel {
+				continue
+			}
+			if item.IsDevelUpgrade {
+				if derr := updateRecordDevelFunc(item.Name, item.DevelCandidateSHA); derr != nil {
+					ui.Warn("could not record -git revision for %s: %v", item.Name, derr)
+				}
+				continue
+			}
+			afterDate, afterErr := updateBuildDateFunc(item.Name)
+			if shouldRecordDevelInstall(beforeDate, beforeErr, afterDate, afterErr) {
+				if derr := updateRecordDevelFunc(item.Name, item.DevelCandidateSHA); derr != nil {
 					ui.Warn("could not record -git revision for %s: %v", item.Name, derr)
 				}
 			}

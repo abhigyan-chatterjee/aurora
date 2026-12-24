@@ -62,6 +62,9 @@ type updateRig struct {
 	recordNames     []string
 	recordFallbacks []string
 	events          []string
+
+	buildDateFn    func(string) (string, error)
+	buildDateCalls int
 }
 
 var fixedNow = time.Date(2026, 1, 15, 12, 0, 0, 0, time.UTC)
@@ -77,12 +80,13 @@ func setupUpdateRig(t *testing.T, report updates.Report) *updateRig {
 		install    func(string, aur.BuildOptions) error
 		findPacnew func() ([]string, error)
 		record     func(string, string) error
+		buildDate  func(string) (string, error)
 		now        func() time.Time
 		stdin      io.Reader
 	}{
 		collect: updateCollectFunc, checkNews: updateCheckNewsFunc, writeNews: updateWriteNewsFunc,
 		system: updateSystemUpdateFunc, install: updateInstallAURFunc, findPacnew: updateFindPacnewFunc,
-		record: updateRecordDevelFunc, now: updateNowFunc, stdin: updateStdin,
+		record: updateRecordDevelFunc, buildDate: updateBuildDateFunc, now: updateNowFunc, stdin: updateStdin,
 	}
 	origCfg := appConfig
 	origFlags := struct{ dry, diff, noDeps, noNews, devel, yes, concise bool }{
@@ -98,6 +102,7 @@ func setupUpdateRig(t *testing.T, report updates.Report) *updateRig {
 		updateInstallAURFunc = orig.install
 		updateFindPacnewFunc = orig.findPacnew
 		updateRecordDevelFunc = orig.record
+		updateBuildDateFunc = orig.buildDate
 		updateNowFunc = orig.now
 		updateStdin = orig.stdin
 		appConfig = origCfg
@@ -164,7 +169,27 @@ func setupUpdateRig(t *testing.T, report updates.Report) *updateRig {
 		rig.recordFallbacks = append(rig.recordFallbacks, fallbackSHA)
 		return nil
 	}
+	updateBuildDateFunc = func(name string) (string, error) {
+		rig.buildDateCalls++
+		if rig.buildDateFn != nil {
+			return rig.buildDateFn(name)
+		}
+		return "", nil
+	}
 	return rig
+}
+
+// buildDateSequence returns a build-date mock yielding seq in order, then
+// repeating the last value.
+func buildDateSequence(seq ...string) func(string) (string, error) {
+	idx := 0
+	return func(string) (string, error) {
+		d := seq[idx]
+		if idx < len(seq)-1 {
+			idx++
+		}
+		return d, nil
+	}
 }
 
 func sampleNews() ([]news.Item, time.Time) {
@@ -566,4 +591,128 @@ func TestUpdate_ConciseSuppressesDevelBaselineNote(t *testing.T) {
 	if strings.Contains(out+errOut, "recorded initial git baseline") {
 		t.Errorf("--concise must suppress devel baseline note, got: %s", out+errOut)
 	}
+}
+
+func TestUpdate_DevelGateCheckDevelFalseNeverRecords(t *testing.T) {
+	t.Run("devel upgrade without --devel", func(t *testing.T) {
+		report := baseReport()
+		report.Entries = []updates.Entry{{
+			Name: "foo-git", Current: "git:aaaaaaa", Candidate: "git:bbbbbbb", Kind: updates.KindAUR,
+			IsDevelUpgrade: true, DevelCandidateSHA: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+		}}
+		rig := setupUpdateRig(t, report)
+		// appConfig.Devel defaults false and --devel is not passed.
+		updateStdin = strings.NewReader("y\n")
+
+		var err error
+		captureBoth(func() { err = update(updateCmd, nil) })
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if len(rig.recordNames) != 0 {
+			t.Errorf("checkDevel=false: updateRecordDevelFunc must never be called, got %v", rig.recordNames)
+		}
+		if rig.buildDateCalls != 0 {
+			t.Errorf("checkDevel=false: zero devel work expected, build date probed %d times", rig.buildDateCalls)
+		}
+		// ForceReinstall still reflects the devel-upgrade kind of rebuild.
+		if len(rig.installOpts) != 1 || !rig.installOpts[0].ForceReinstall {
+			t.Errorf("IsDevelUpgrade must still pass ForceReinstall:true, got %+v", rig.installOpts)
+		}
+	})
+	t.Run("vercmp upgrade without --devel", func(t *testing.T) {
+		report := baseReport()
+		report.Entries = []updates.Entry{{
+			Name: "foo-git", Current: "1.0", Candidate: "1.1", Kind: updates.KindAUR,
+		}}
+		rig := setupUpdateRig(t, report)
+		rig.buildDateFn = buildDateSequence("", "2026-01-15")
+		updateStdin = strings.NewReader("y\n")
+
+		var err error
+		captureBoth(func() { err = update(updateCmd, nil) })
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if len(rig.recordNames) != 0 {
+			t.Errorf("checkDevel=false: updateRecordDevelFunc must never be called, got %v", rig.recordNames)
+		}
+		if rig.buildDateCalls != 0 {
+			t.Errorf("checkDevel=false: zero devel work expected, build date probed %d times", rig.buildDateCalls)
+		}
+	})
+}
+
+func TestUpdate_DevelUpgradeForcesReinstallAndRecords(t *testing.T) {
+	report := baseReport()
+	report.Entries = []updates.Entry{{
+		Name: "foo-git", Current: "git:aaaaaaa", Candidate: "git:bbbbbbb", Kind: updates.KindAUR,
+		IsDevelUpgrade: true, DevelCandidateSHA: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+	}}
+	rig := setupUpdateRig(t, report)
+	appConfig.Devel = true
+	updateStdin = strings.NewReader("y\n")
+
+	var err error
+	captureBoth(func() { err = update(updateCmd, nil) })
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if len(rig.installOpts) != 1 || !rig.installOpts[0].ForceReinstall {
+		t.Errorf("checkDevel=true + IsDevelUpgrade must pass ForceReinstall:true, got %+v", rig.installOpts)
+	}
+	if len(rig.recordNames) != 1 || rig.recordNames[0] != "foo-git" {
+		t.Errorf("expected updateRecordDevelFunc for foo-git, got %v", rig.recordNames)
+	}
+	if len(rig.recordFallbacks) != 1 || rig.recordFallbacks[0] != "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb" {
+		t.Errorf("expected candidate SHA fallback, got %v", rig.recordFallbacks)
+	}
+	// makepkg --force guarantees the reinstall, so no build-date gate.
+	if rig.buildDateCalls != 0 {
+		t.Errorf("devel upgrade must record directly without build-date probes, got %d calls", rig.buildDateCalls)
+	}
+}
+
+func TestUpdate_VercmpGitUpgradeBuildDateGate(t *testing.T) {
+	t.Run("build date unchanged does not record", func(t *testing.T) {
+		report := baseReport()
+		report.Entries = []updates.Entry{{
+			Name: "foo-git", Current: "1.0", Candidate: "1.1", Kind: updates.KindAUR,
+		}}
+		rig := setupUpdateRig(t, report)
+		appConfig.Devel = true
+		rig.buildDateFn = buildDateSequence("2026-01-01", "2026-01-01")
+		updateStdin = strings.NewReader("y\n")
+
+		var err error
+		captureBoth(func() { err = update(updateCmd, nil) })
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if len(rig.installOpts) != 1 || rig.installOpts[0].ForceReinstall {
+			t.Errorf("vercmp upgrade must not force reinstall, got %+v", rig.installOpts)
+		}
+		if len(rig.recordNames) != 0 {
+			t.Errorf("unchanged build date (--needed skipped): must not record, got %v", rig.recordNames)
+		}
+	})
+	t.Run("build date changed records", func(t *testing.T) {
+		report := baseReport()
+		report.Entries = []updates.Entry{{
+			Name: "foo-git", Current: "1.0", Candidate: "1.1", Kind: updates.KindAUR,
+		}}
+		rig := setupUpdateRig(t, report)
+		appConfig.Devel = true
+		rig.buildDateFn = buildDateSequence("2026-01-01", "2026-01-15")
+		updateStdin = strings.NewReader("y\n")
+
+		var err error
+		captureBoth(func() { err = update(updateCmd, nil) })
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if len(rig.recordNames) != 1 || rig.recordNames[0] != "foo-git" {
+			t.Errorf("changed build date: expected one record for foo-git, got %v", rig.recordNames)
+		}
+	})
 }

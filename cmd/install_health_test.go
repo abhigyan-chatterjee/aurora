@@ -16,12 +16,16 @@ func resetHealthGlobals(t *testing.T) {
 	t.Helper()
 	origNow := installNowFunc
 	origRecord := installRecordDevel
+	origBuildDate := installBuildDateFunc
+	origInstallAUR := installAURFunc
 	origBatch := installAURInfoBatchFunc
 	origRepo := installRepoMapFunc
 	origOrder := installResolveOrderFunc
 	t.Cleanup(func() {
 		installNowFunc = origNow
 		installRecordDevel = origRecord
+		installBuildDateFunc = origBuildDate
+		installAURFunc = origInstallAUR
 		installAURInfoBatchFunc = origBatch
 		installRepoMapFunc = origRepo
 		installResolveOrderFunc = origOrder
@@ -225,4 +229,136 @@ func TestOrderAURInstallPlan_DepHealthChecks(t *testing.T) {
 			t.Errorf("dep with failed lookup must stay silent, got: %s", out)
 		}
 	})
+}
+
+// runInstallAURPackage installs one AUR package through installAURPackage
+// with mocked build-date probes and recording, returning what was recorded,
+// how many times the build date was probed, and the install error.
+func runInstallAURPackage(t *testing.T, develEnabled bool, name string, dates []string, installErr error) (recorded []string, buildDateCalls int, err error) {
+	t.Helper()
+	resetHealthGlobals(t)
+	appConfig.Devel = develEnabled
+
+	origInspect := installInspectFlag
+	t.Cleanup(func() { installInspectFlag = origInspect })
+	installInspectFlag = false
+
+	idx := 0
+	installBuildDateFunc = func(string) (string, error) {
+		buildDateCalls++
+		if len(dates) == 0 {
+			return "", nil
+		}
+		d := dates[idx]
+		if idx < len(dates)-1 {
+			idx++
+		}
+		return d, nil
+	}
+	installRecordDevel = func(pkg string) error {
+		recorded = append(recorded, pkg)
+		return nil
+	}
+	installAURFunc = func(string, aur.BuildOptions) error { return installErr }
+
+	reader := bufio.NewReader(strings.NewReader(""))
+	err = installAURPackage(installPlanItem{Name: name, Source: resolve.SourceAUR}, reader)
+	return recorded, buildDateCalls, err
+}
+
+func TestInstallAURPackage_DevelDisabledNeverRecords(t *testing.T) {
+	recorded, buildDateCalls, err := runInstallAURPackage(t, false, "foo-git", []string{"", "2026-01-15"}, nil)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if len(recorded) != 0 {
+		t.Errorf("devel disabled: installRecordDevel must never be called, got %v", recorded)
+	}
+	if buildDateCalls != 0 {
+		t.Errorf("devel disabled: zero devel work expected, but build date was probed %d times", buildDateCalls)
+	}
+}
+
+func TestInstallAURPackage_NonGitNeverRecords(t *testing.T) {
+	recorded, buildDateCalls, err := runInstallAURPackage(t, true, "foo", []string{"", "2026-01-15"}, nil)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if len(recorded) != 0 {
+		t.Errorf("non-git package: installRecordDevel must not be called, got %v", recorded)
+	}
+	if buildDateCalls != 0 {
+		t.Errorf("non-git package: build date must not be probed, got %d calls", buildDateCalls)
+	}
+}
+
+func TestInstallAURPackage_NeededSkipDoesNotRecord(t *testing.T) {
+	// Package already installed at the same build date: makepkg --needed
+	// skipped the install, so no new SHA may be recorded.
+	recorded, buildDateCalls, err := runInstallAURPackage(t, true, "foo-git", []string{"2026-01-01 10:00", "2026-01-01 10:00"}, nil)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if len(recorded) != 0 {
+		t.Errorf("same build date (--needed skipped): must not record, got %v", recorded)
+	}
+	if buildDateCalls != 2 {
+		t.Errorf("expected before+after build date probes, got %d", buildDateCalls)
+	}
+}
+
+func TestInstallAURPackage_FreshInstallRecords(t *testing.T) {
+	recorded, _, err := runInstallAURPackage(t, true, "foo-git", []string{"", "2026-01-15 10:00"}, nil)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if len(recorded) != 1 || recorded[0] != "foo-git" {
+		t.Errorf("fresh install (before empty, after set): expected one record for foo-git, got %v", recorded)
+	}
+}
+
+func TestInstallAURPackage_ReinstallRecords(t *testing.T) {
+	recorded, _, err := runInstallAURPackage(t, true, "foo-git", []string{"2026-01-01 10:00", "2026-01-15 10:00"}, nil)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if len(recorded) != 1 || recorded[0] != "foo-git" {
+		t.Errorf("reinstall (build date changed): expected one record for foo-git, got %v", recorded)
+	}
+}
+
+func TestInstallAURPackage_FailureDoesNotRecord(t *testing.T) {
+	recorded, _, err := runInstallAURPackage(t, true, "foo-git", []string{"", "2026-01-15 10:00"}, errors.New("build failed"))
+	if err == nil {
+		t.Fatal("expected install error to propagate")
+	}
+	if len(recorded) != 0 {
+		t.Errorf("failed install must not record, got %v", recorded)
+	}
+}
+
+func TestShouldRecordDevelInstall(t *testing.T) {
+	boom := errors.New("boom")
+	cases := []struct {
+		name       string
+		before     string
+		beforeErr  error
+		after      string
+		afterErr   error
+		wantRecord bool
+	}{
+		{"fresh install", "", nil, "2026-01-15", nil, true},
+		{"reinstall changed date", "2026-01-01", nil, "2026-01-15", nil, true},
+		{"needed skipped same date", "2026-01-01", nil, "2026-01-01", nil, false},
+		{"still not installed", "", nil, "", nil, false},
+		{"before probe failed", "", boom, "2026-01-15", nil, false},
+		{"after probe failed", "", nil, "2026-01-15", boom, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := shouldRecordDevelInstall(tc.before, tc.beforeErr, tc.after, tc.afterErr); got != tc.wantRecord {
+				t.Errorf("shouldRecordDevelInstall(%q, %v, %q, %v) = %v, want %v", tc.before, tc.beforeErr, tc.after, tc.afterErr, got, tc.wantRecord)
+			}
+		})
+	}
 }
