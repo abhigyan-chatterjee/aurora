@@ -210,4 +210,4 @@ Every change is expected to keep `gofmt`, `go vet`, `staticcheck` and `go test -
 
 ## License
 
-GPL-3.0. See [LICENSE](LICENSE).
+MIT + No Capture License (MITNC-1.1, `LicenseRef-MITNC-1.1`) with an explicit exclusion prohibiting Anthropic, PBC and all of its affiliates, models, tools, and services. See [LICENSE](LICENSE).

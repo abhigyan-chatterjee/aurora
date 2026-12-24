@@ -144,6 +144,7 @@ jobs:
           rm -rf /tmp/pkgbuild
           mkdir -p /tmp/pkgbuild
           cp packaging/PKGBUILD /tmp/pkgbuild/PKGBUILD
+          cp LICENSE /tmp/pkgbuild/LICENSE
           sed -i "s/^pkgver=.*/pkgver=${VERSION}/" /tmp/pkgbuild/PKGBUILD
 
           # Generate shell completions once from the amd64 binary so aarch64
@@ -164,7 +165,7 @@ jobs:
             cp "${pkg_file}" "dist/aurora-${arch}.pkg.tar.zst"
             ( cd dist && sha256sum "aurora-${arch}.pkg.tar.zst" > "aurora-${arch}.pkg.tar.zst.sha256" )
             pacman -Qp "dist/aurora-${arch}.pkg.tar.zst"
-            pacman -Qlp "dist/aurora-${arch}.pkg.tar.zst" | grep -E '(usr/bin/aurora|bash-completion|site-functions|vendor_completions)'
+            pacman -Qlp "dist/aurora-${arch}.pkg.tar.zst" | grep -E '(usr/bin/aurora|usr/share/licenses|bash-completion|site-functions|vendor_completions)'
           done
 
           ls -l dist

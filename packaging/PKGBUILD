@@ -5,7 +5,7 @@ pkgrel=1
 pkgdesc="Arch Linux package workflow assistant wrapping pacman and the AUR"
 arch=('x86_64' 'aarch64')
 url="https://github.com/abhigyan-chatterjee/aurora"
-license=('GPL-3.0-or-later')
+license=('LicenseRef-MITNC-1.1')
 depends=('pacman' 'git' 'sudo')
 optdepends=(
   'pacman-contrib: repository upgrade checks (checkupdates) and pacdiff support'
@@ -25,6 +25,18 @@ sha256sums_aarch64=('SKIP')
 
 package() {
   install -Dm755 "${srcdir}/${pkgname}-${pkgver}-${CARCH}" "${pkgdir}/usr/bin/aurora"
+
+  local license_file=""
+  if [[ -f "${srcdir}/LICENSE" ]]; then
+    license_file="${srcdir}/LICENSE"
+  elif [[ -f "${startdir}/LICENSE" ]]; then
+    license_file="${startdir}/LICENSE"
+  elif [[ -f "${startdir}/../LICENSE" ]]; then
+    license_file="${startdir}/../LICENSE"
+  fi
+  if [[ -n "${license_file}" ]]; then
+    install -Dm644 "${license_file}" "${pkgdir}/usr/share/licenses/${pkgname}/LICENSE"
+  fi
 
   # Prefer pre-generated completion files (used by CI when cross-packaging
   # aarch64 on an x86_64 host) without requiring them in source=().
